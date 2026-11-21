@@ -973,6 +973,28 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(h.request("https://www.subtitlecat.com/subs/1645/A b%20c - 01x05.srt"), b"ok")
         self.assertEqual(seen, ["https://www.subtitlecat.com/subs/1645/A%20b%20c%20-%2001x05.srt"])
 
+    def test_title_filter_drops_other_titles(self):
+        t = "Jackass Best and Last"
+        self.assertTrue(subhub.title_matches(t, "Jackass.Best.and.Last.2026.1080p.WEBRip-PSA"))
+        self.assertTrue(subhub.title_matches(t, "* תרגום אולפנים * jackass.best.and.last.2026.720p"))
+        self.assertFalse(subhub.title_matches(t, "Best.Of.The.Best.2026.1080p.WEBRip"))
+        self.assertFalse(subhub.title_matches(t, "My.Best.Friend.His.Girlfriend.And.Me.2026"))
+        self.assertTrue(subhub.title_matches(t, "WEB 1080p", "Jackass: Best and Last"))   # site title
+        self.assertTrue(subhub.title_matches("Bobcat Goldthwait's Misfits and Monsters",
+                                             "Bobcat Goldthwait s Misfits   Monsters - 01x05"))
+        self.assertTrue(subhub.title_matches("עבודה ערבית", "Avoda.Aravit.S01E01"))   # no Latin words: keep
+        self.assertTrue(subhub.title_matches("Amélie", "Amelie.2001.1080p"))
+
+        class Src(subhub.Source):
+            type_ = "subtitlecat"
+            def search(self, q):
+                return [subhub.Result("x", "he", "Best.Of.The.Best.2026", {"i": 1}, by_name=True),
+                        subhub.Result("x", "he", "Jackass.Best.and.Last.2026", {"i": 2}, by_name=True),
+                        subhub.Result("x", "he", "WEB-DL", {"i": 3}),                 # by IMDb id: keep
+                        subhub.Result("x", "he", "Other", {"i": 4}, exact=True, by_name=True)]
+        res, _ = subhub.search_all(subhub.Query(title=t, year=2026, languages=["he"]), {"x": Src(FakeHttp({}))})
+        self.assertEqual(sorted(r.ref["i"] for r in res), [2, 3, 4])
+
     def test_subtitlecat_reports_blocked_pages(self):
         class H(FakeHttp):
             def get_text(self, url, **kw):

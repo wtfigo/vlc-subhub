@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.7.3"
+local VERSION = "0.7.4"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -293,12 +293,16 @@ local function ensure_dirs()
   end
 end
 
+-- Wait ms milliseconds. vlc.misc.mwait can return at once (seen in VLC 3.0.24
+-- during a button callback). Then the loops that wait for the helper ended too
+-- early ("The helper did not answer in time"). So check the real time, and if
+-- mwait did not wait, wait in a short loop until the time is over.
 local function sleep_ms(ms)
-  if vlc.misc and vlc.misc.mwait and vlc.misc.mdate then
-    vlc.misc.mwait(vlc.misc.mdate() + ms * 1000)
-    return true
-  end
-  return false
+  if not (vlc.misc and vlc.misc.mdate) then return false end
+  local target = vlc.misc.mdate() + ms * 1000
+  if vlc.misc.mwait then vlc.misc.mwait(target) end
+  while vlc.misc.mdate() < target do end
+  return true
 end
 
 -- ------------------------------------------------------------ JSON/text ---
@@ -436,13 +440,14 @@ local function poll(id)
 end
 
 local function wait_for(id, seconds)
-  local loops = math.floor(seconds * 1000 / 150)
-  for _ = 1, loops do
+  -- Count real time, not loops: a loop can take less time than expected.
+  local start = os.time()
+  repeat
     local r = poll(id)
     if r then return r end
-    sleep_ms(150)
-  end
-  return nil
+    if not sleep_ms(150) then break end
+  until os.difftime(os.time(), start) >= seconds
+  return poll(id)
 end
 
 -- Run a request and wait for the answer.

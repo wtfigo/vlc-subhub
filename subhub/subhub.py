@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,7 +54,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -259,6 +260,8 @@ class Result:
     date: str = ""        # upload date YYYY-MM-DD when the source gives it
     hi: bool = False      # for the hearing impaired (SDH)
     score: int = 0        # match with the video file name (see match_score)
+    by_name: bool = False  # found by a name search (the site may add other titles)
+    context: str = ""     # title text from the site, used with release to check the title
 
     def token(self) -> str:
         payload = {"s": self.source, "l": self.lang, "n": self.release[:200], "r": self.ref}
@@ -341,6 +344,35 @@ def match_score(release: str, video_name: str) -> int:
     return score
 
 
+TITLE_STOP = {"the", "a", "an", "and", "of", "in", "on", "to", "at", "for", "with"}
+
+
+def _latin(text: str) -> str:
+    """Lower case, accents removed ("Amélie" -> "amelie"). Other scripts drop out."""
+    return unicodedata.normalize("NFKD", text.casefold()).encode("ascii", "ignore").decode("ascii")
+
+
+def title_words(title: str) -> list[str]:
+    # Latin words only: release names are in Latin letters. A Hebrew title gives
+    # no words, so the filter keeps every result.
+    words = re.split(r"[^a-z0-9]+", _latin(title))
+    return [w for w in words if len(w) >= 2 and w not in TITLE_STOP and not re.fullmatch(r"(19|20)\d\d", w)]
+
+
+def title_matches(title: str, *texts: str) -> bool:
+    """True when every main word of the title is in the texts.
+
+    Name searches on some sites also return other titles ("Best of the Best"
+    for "Jackass Best and Last"). Letters only, so "Goldthwait's" matches
+    "Goldthwait s" and "goldthwaits".
+    """
+    words = title_words(title)
+    if not words:
+        return True
+    hay = re.sub(r"[^a-z0-9]+", "", _latin(" ".join(texts)))
+    return all(w in hay for w in words)
+
+
 def is_hi(release: str) -> bool:
     tokens = set(re.split(r"[^a-z0-9]+", release.lower()))
     return bool(tokens & {"hi", "sdh", "cc"})
@@ -352,7 +384,13 @@ ISO639_2 = {"eng": "en", "heb": "he", "fre": "fr", "fra": "fr", "spa": "es", "ge
             "ita": "it", "por": "pt", "rus": "ru", "ara": "ar", "dut": "nl", "nld": "nl", "pol": "pl",
             "tur": "tr", "ukr": "uk", "rum": "ro", "ron": "ro", "hun": "hu", "gre": "el", "ell": "el",
             "per": "fa", "fas": "fa", "chi": "zh", "zho": "zh", "jpn": "ja", "kor": "ko", "swe": "sv",
-            "nor": "no", "dan": "da", "fin": "fi", "cze": "cs", "ces": "cs", "yid": "yi", "amh": "am"}
+            "nor": "no", "dan": "da", "fin": "fi", "cze": "cs", "ces": "cs", "yid": "yi", "amh": "am",
+            "slo": "sk", "slk": "sk", "slv": "sl", "ice": "is", "isl": "is", "bul": "bg", "hrv": "hr",
+            "srp": "sr", "scc": "sr", "bos": "bs", "est": "et", "lav": "lv", "lit": "lt", "cat": "ca",
+            "vie": "vi", "tha": "th", "ind": "id", "may": "ms", "msa": "ms", "hin": "hi", "nob": "no",
+            "nno": "no", "glg": "gl", "baq": "eu", "eus": "eu", "fil": "tl", "tgl": "tl", "mac": "mk",
+            "mkd": "mk", "alb": "sq", "sqi": "sq", "geo": "ka", "kat": "ka", "arm": "hy", "hye": "hy",
+            "ben": "bn", "tam": "ta", "tel": "te", "urd": "ur", "kaz": "kk", "aze": "az", "bel": "be"}
 TEXT_CODECS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASCII": "srt", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass",
                "S_TEXT/WEBVTT": "vtt", "subrip": "srt", "ass": "ass", "ssa": "ass", "webvtt": "vtt",
                "mov_text": "srt", "text": "srt"}
@@ -666,11 +704,14 @@ class OpenSubtitles(Source):
         if q.is_episode:
             params["type"] = "tvshow"
         data = self.http.get_json(f"{self.base}/features?{self._qs(params)}", headers=self._headers())
+        found = []
         for item in data.get("data") or []:
-            imdb = (item.get("attributes") or {}).get("imdb_id")
+            a = item.get("attributes") or {}
+            imdb = a.get("imdb_id")
             if isinstance(imdb, int) and imdb > 0:
-                return f"tt{imdb:07d}"
-        return ""
+                found.append((not title_matches(q.title, str(a.get("title") or "")), f"tt{imdb:07d}"))
+        # Prefer a title with all the words; else the site's first answer.
+        return min(found, key=lambda x: x[0])[1] if found else ""
 
     def _variants(self, q: Query) -> list[dict]:
         """Search like VLSub: by file hash, by IMDb id and by name. Merge the results."""
@@ -712,9 +753,12 @@ class OpenSubtitles(Source):
         except SubHubError as e:
             return e
         by_hash = "moviehash" in params
+        by_name = "query" in params
         results = []
         for item in data.get("data") or []:
             a = item.get("attributes") or {}
+            fd = a.get("feature_details") if isinstance(a.get("feature_details"), dict) else {}
+            context = " ".join(str(fd.get(k) or "") for k in ("title", "movie_name", "parent_title"))
             files = a.get("files") or []
             if not files or not isinstance(files[0].get("file_id"), int):
                 continue
@@ -731,7 +775,8 @@ class OpenSubtitles(Source):
             results.append(Result(self.name, lang, release, ref,
                                   int(a.get("download_count") or 0), exact,
                                   date=str(a.get("upload_date") or "")[:10],
-                                  hi=bool(a.get("hearing_impaired"))))
+                                  hi=bool(a.get("hearing_impaired")),
+                                  by_name=by_name and not exact, context=context))
         return results
 
     def _login(self) -> tuple[str, str]:
@@ -805,14 +850,17 @@ class SubDL(Source):
         return ""
 
     def search(self, q: Query) -> list[Result]:
+        by_name = not q.imdb
         try:
             data = self._call(q)
         except SubHubError:
             if not (q.imdb and q.title):
                 raise
+            by_name = True
             # The IMDb id may belong to another title with the same name: retry by name.
             data = self._call(Query(title=q.title, year=q.year, season=q.season,
                                     episode=q.episode, languages=q.languages, any_lang=q.any_lang))
+        context = " ".join(str(r.get("name") or "") for r in (data.get("results") or [])[:1] if isinstance(r, dict))
         results = []
         for s in data.get("subtitles") or []:
             url = str(s.get("url") or "")
@@ -822,7 +870,8 @@ class SubDL(Source):
             if not LANG_RE.match(lang):
                 continue
             release = s.get("release_name") or s.get("name") or "SubDL"
-            results.append(Result(self.name, lang, str(release), {"url": url}, hi=bool(s.get("hi"))))
+            results.append(Result(self.name, lang, str(release), {"url": url}, hi=bool(s.get("hi")),
+                                  by_name=by_name, context=context))
         return results
 
     def download(self, ref: dict) -> bytes:
@@ -1057,7 +1106,7 @@ class SubtitleCat(Source):
                 continue
             release = urllib.parse.unquote(path.rsplit("/", 1)[-1])
             release = self.LANG_SUFFIX.sub("", release)
-            out.append(Result(self.name, lang, release, {"path": path}))
+            out.append(Result(self.name, lang, release, {"path": path}, by_name=True))
         return out
 
     def download(self, ref: dict) -> bytes:
@@ -1442,6 +1491,12 @@ def search_all(q: Query, sources: dict[str, Source],
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(second)) as pool:
                 for found in pool.map(run_any, second.items()):
                     results.extend(found)
+
+    # Name searches can bring other titles: keep a result only when its name
+    # (or the title the site gives) has every main word of the title.
+    if q.title:
+        results = [r for r in results
+                   if r.exact or not r.by_name or title_matches(q.title, r.release, r.context)]
 
     order = {lang: i for i, lang in enumerate(q.languages)}
     order.setdefault("en", len(order))      # English first among the others: easy to translate
@@ -1874,8 +1929,16 @@ def action_search(req: dict, http: Http) -> None:
             label = f"track {t.index + 1}" + (f" {t.name}" if t.name else "")
             embedded.append(Result("embedded", t.lang if LANG_RE.match(t.lang or "") else "xx",
                                    label, {"track": t.index}))
+    # Tracks in the video: a track in a wanted language goes first. Other tracks
+    # are already in VLC (Subtitle > Sub Track), so list them (at the end, to
+    # translate) only when no subtitle in a wanted language was found.
     order = {l: i for i, l in enumerate(q.languages)}
-    results = sorted(embedded, key=lambda r: order.get(r.lang, 99)) + results
+    order.setdefault("en", len(order))
+    wanted = [r for r in embedded if r.lang in q.languages]
+    others = sorted((r for r in embedded if r.lang not in q.languages), key=lambda r: order.get(r.lang, 99))
+    if wanted or any(r.lang in q.languages for r in results):
+        others = []
+    results = sorted(wanted, key=lambda r: order.get(r.lang, 99)) + results + others
     year = f"({q.year})" if q.year else ""
     emit("INFO", " ".join(x for x in (q.title, year, episode_tag(q), q.imdb) if x))
     counts: dict[str, int] = {}
