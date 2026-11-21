@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.9.0"
+local VERSION = "0.10.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -70,6 +70,15 @@ local STR = {
     nothing_pending = "Nothing is running.",
     select_first = "Select a result first.",
     preview_btn = "Preview", undo_btn = "Previous subtitle",
+    find_btn = "Find and load", next_btn = "Not right? Next", translate_to = "Translate to %s",
+    more_btn = "More...", simple_btn = "Simple view",
+    simple_ready = "Ready. Click Find and load.",
+    simple_exists = "A subtitle is already next to the video (VLC loaded it). Click Find and load again for a new one.",
+    simple_inside = "The video already has a %s subtitle (track %s): choose it in Subtitle > Sub Track. Click Find and load again to download anyway.",
+    simple_loaded = "%s   (%d of %d. Not right? Click Next.)",
+    simple_none = "No subtitle found. Click More... to check the title, season and episode.",
+    simple_no_lang = "No %s subtitle. The best one is %s from %s: click Translate to %s (about 1 cent).",
+    simple_no_next = "No more results. Click More... to see the full list.",
     previewing = "Reading the first lines from %s...",
     preview = "Preview (quality %s%%%s): %s",
     preview_ok = "", preview_warn = ", %s",
@@ -152,6 +161,15 @@ local STR = {
     nothing_pending = "שום דבר לא רץ כרגע.",
     select_first = "בחר קודם תוצאה.",
     preview_btn = "תצוגה מקדימה", undo_btn = "הכתובית הקודמת",
+    find_btn = "מצא וטען", next_btn = "לא מתאים? הבאה", translate_to = "תרגם ל%s",
+    more_btn = "עוד...", simple_btn = "תצוגה פשוטה",
+    simple_ready = "מוכן. לחץ על מצא וטען.",
+    simple_exists = "כבר יש כתובית ליד הסרט (VLC טען אותה). לחץ שוב על מצא וטען כדי לקבל חדשה.",
+    simple_inside = "בסרט כבר יש כתובית ב%s (רצועה %s): בחר אותה ב-Subtitle > Sub Track. לחץ שוב על מצא וטען כדי להוריד בכל זאת.",
+    simple_loaded = "%s   (%d מתוך %d. לא מתאים? לחץ על הבאה.)",
+    simple_none = "לא נמצאה כתובית. לחץ על עוד... כדי לבדוק את השם, העונה והפרק.",
+    simple_no_lang = "אין כתובית ב%s. הכי טובה: %s מ-%s. לחץ על תרגם ל%s (בערך סנט).",
+    simple_no_next = "אין עוד תוצאות. לחץ על עוד... כדי לראות את כל הרשימה.",
     previewing = "קורא את השורות הראשונות מ-%s...",
     preview = "תצוגה מקדימה (איכות %s%%%s): %s",
     preview_ok = "", preview_warn = ", %s",
@@ -225,7 +243,12 @@ local w = {}
 local results = {}
 local req_counter = 0
 local ui = "en"
-local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, style = false, sort = 1 }
+local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, style = false, sort = 1,
+                mode = 1 }   -- mode 1 = simple window, 2 = advanced window
+
+-- Simple window state (stage 5 of the UX review).
+local guessed = { season = "", episode = "" }   -- from the video name; the simple window has no fields
+local simple = { cand = {}, pos = 0, pick = nil, ack_uri = nil }
 
 -- Sort modes for the result list. The saved choice is an index: add new modes at the end.
 local SORTS = { "best", "lang", "name", "newest", "downloads", "source" }
@@ -550,10 +573,12 @@ local function prefill()
   local item = vlc.input.item()
   if not (item and w.title) then return end
   local title, season, episode = guess(item:name() or "")
+  guessed.season, guessed.episode = season, episode
+  simple.cand, simple.pos, simple.pick, simple.ack_uri = {}, 0, nil, nil
   w.title:set_text(title)
-  w.season:set_text(season)
-  w.episode:set_text(episode)
-  w.imdb:set_text("")
+  if w.season then w.season:set_text(season) end
+  if w.episode then w.episode:set_text(episode) end
+  if w.imdb then w.imdb:set_text("") end
   set_loaded(T("loaded_none"))
   dlg:update()
 end
@@ -581,24 +606,26 @@ local function load_prefs()
     elseif k == "target" and TARGETS[n or 0] then prefs.target = n
     elseif k == "ui" and UI_LANGS[n or 0] then prefs.ui = n
     elseif k == "sort" and SORTS[n or 0] then prefs.sort = n
+    elseif k == "mode" and (n == 1 or n == 2) then prefs.mode = n
     elseif k == "auto" or k == "hidehi" or k == "style" then prefs[k] = (v == "1") end
   end
   f:close()
 end
 
+-- Each window has only some of the widgets: read the ones that exist.
 local function save_prefs()
-  if not (w.langs and w.target and w.auto and w.hidehi and w.ui and w.style) then return end
-  prefs.langs = w.langs:get_value() or prefs.langs
-  prefs.target = w.target:get_value() or prefs.target
-  prefs.ui = w.ui:get_value() or prefs.ui
-  prefs.auto = w.auto:get_checked() and true or false
-  prefs.hidehi = w.hidehi:get_checked() and true or false
-  prefs.style = w.style:get_checked() and true or false
+  if not dlg then return end
+  if w.langs then prefs.langs = w.langs:get_value() or prefs.langs end
+  if w.target then prefs.target = w.target:get_value() or prefs.target end
+  if w.ui then prefs.ui = w.ui:get_value() or prefs.ui end
+  if w.auto then prefs.auto = w.auto:get_checked() and true or false end
+  if w.hidehi then prefs.hidehi = w.hidehi:get_checked() and true or false end
+  if w.style then prefs.style = w.style:get_checked() and true or false end
   local f = io.open(prefs_path(), "wb")
   if not f then return end
-  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\nstyle=%d\nsort=%d\n", prefs.langs,
-                        prefs.target, prefs.ui, prefs.auto and 1 or 0, prefs.hidehi and 1 or 0,
-                        prefs.style and 1 or 0, prefs.sort))
+  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\nstyle=%d\nsort=%d\nmode=%d\n",
+                        prefs.langs, prefs.target, prefs.ui, prefs.auto and 1 or 0,
+                        prefs.hidehi and 1 or 0, prefs.style and 1 or 0, prefs.sort, prefs.mode))
   f:close()
 end
 
@@ -613,10 +640,17 @@ end
 -- -------------------------------------------------------------- results ---
 
 local function selected_langs()
-  return (LANG_SETS[w.langs:get_value()] or LANG_SETS[1])[2]
+  local id = w.langs and w.langs:get_value() or prefs.langs
+  return (LANG_SETS[id] or LANG_SETS[1])[2]
+end
+
+local function hide_hi()
+  if w.hidehi then return w.hidehi:get_checked() end
+  return prefs.hidehi
 end
 
 local function selected_result()
+  if not w.list then return simple.pick end     -- simple window: no list
   local sel = w.list:get_selection()
   for id, _ in pairs(sel or {}) do
     return results[id]
@@ -663,8 +697,9 @@ local function sorted_view()
 end
 
 local function render_results()
+  if not w.list then return #results end
   w.list:clear()
-  local hide = w.hidehi:get_checked()
+  local hide = hide_hi()
   local shown = 0
   for _, n in ipairs(sorted_view()) do
     local r = results[n]
@@ -741,9 +776,13 @@ local function apply_search(records, prefix)
 end
 
 local function search_request()
+  local function text(widget, fallback)
+    if widget then return trim(widget:get_text()) end
+    return fallback or ""
+  end
   return {
-    action = "search", title = trim(w.title:get_text()), season = trim(w.season:get_text()),
-    episode = trim(w.episode:get_text()), imdb = trim(w.imdb:get_text()),
+    action = "search", title = text(w.title), season = text(w.season, guessed.season),
+    episode = text(w.episode, guessed.episode), imdb = text(w.imdb),
     languages = selected_langs(), media_uri = current_uri() }
 end
 
@@ -751,7 +790,11 @@ end
 local function search_now(prefix)
   set_status((prefix or "") .. T("searching"))
   local records, err = call(search_request(), 60)
-  if not records then w.list:clear() set_status(err) return nil end
+  if not records then
+    if w.list then w.list:clear() end
+    set_status(err)
+    return nil
+  end
   return apply_search(records, prefix)
 end
 
@@ -861,7 +904,7 @@ end
 
 local function best_result()
   local first = selected_langs()[1]
-  local hide = w.hidehi:get_checked()
+  local hide = hide_hi()
   for _, r in ipairs(results) do
     if r.lang == first and r.source ~= "In the video" and not (hide and r.hi)
        and (r.exact or r.score >= 50 or r.pct >= 75) then return r end
@@ -922,7 +965,7 @@ end
 -- With no selection, translate the last downloaded subtitle.
 local function on_translate()
   save_prefs()
-  local t_id = w.target:get_value()
+  local t_id = w.target and w.target:get_value() or prefs.target
   local t = TARGETS[t_id] or TARGETS[1]
   local r = selected_result()
   local key = (r and r.token or (last_download and last_download.path) or "") .. "|" .. tostring(t_id)
@@ -1240,6 +1283,71 @@ local function on_settings()
   set_status(T("settings_open"))
 end
 
+-- ------------------------------------------------- simple window (stage 5) ---
+
+-- Results in a wanted language, best first (the helper sorts by percent).
+-- Tracks inside the video are left out: VLC can show them without a download.
+local function simple_candidates()
+  local langs, hide, out = selected_langs(), hide_hi(), {}
+  for _, r in ipairs(results) do
+    local wanted = false
+    for _, l in ipairs(langs) do if l == r.lang then wanted = true end end
+    if wanted and r.source ~= "In the video" and not (hide and r.hi) then out[#out + 1] = r end
+  end
+  return out
+end
+
+local function load_candidate(pos)
+  local r = simple.cand[pos]
+  simple.pos, simple.pick = pos, r
+  if download_and_load(r) then
+    set_status(T("simple_loaded", w.status:get_text(), pos, #simple.cand))
+  end
+end
+
+local function on_find_load()
+  save_prefs()
+  local uri = current_uri()
+  local existing = search_now()
+  local first = selected_langs()[1]
+  if simple.ack_uri ~= uri then
+    -- Do not replace what is already there without a second click.
+    if existing then
+      simple.ack_uri = uri
+      set_status(T("simple_exists"))
+      return
+    end
+    for _, e in ipairs(embedded) do
+      if e.lang == first then
+        simple.ack_uri = uri
+        set_status(T("simple_inside", lang_word(first), e.n))
+        return
+      end
+    end
+  end
+  simple.cand = simple_candidates()
+  if #simple.cand == 0 then
+    simple.pick = nil
+    for _, r in ipairs(results) do
+      if r.source ~= "In the video" and not (hide_hi() and r.hi) then simple.pick = r break end
+    end
+    if simple.pick then
+      local t = TARGETS[prefs.target] or TARGETS[1]
+      set_status(T("simple_no_lang", lang_word(first), simple.pick.lang:upper(), simple.pick.site, label_of(t)))
+    else
+      set_status(T("simple_none"))
+    end
+    return
+  end
+  load_candidate(1)
+end
+
+local function on_next()
+  if #simple.cand == 0 then set_status(T("simple_ready")) return end
+  if simple.pos >= #simple.cand then set_status(T("simple_no_next")) return end
+  load_candidate(simple.pos + 1)
+end
+
 local function on_close()
   vlc.deactivate()
 end
@@ -1259,10 +1367,25 @@ local function safe(fn)
   end
 end
 
-local function show_dialog()
-  load_prefs()
-  ui = (UI_LANGS[prefs.ui] or UI_LANGS[1])[2]
-  dlg = vlc.dialog("SubHub " .. VERSION .. " - subtitle search")
+local switch_mode
+
+-- Simple window: 5 controls for the main task (UX review, stage 5, F-02/F-03/F-07).
+local function build_simple()
+  dlg:add_label(T("title"), 1, 1, 1, 1)
+  w.title = dlg:add_text_input("", 2, 1, 3, 1)
+  dlg:add_button(T("find_btn"), safe(on_find_load), 1, 2, 1, 1)
+  dlg:add_button(T("next_btn"), safe(on_next), 2, 2, 1, 1)
+  local t = TARGETS[prefs.target] or TARGETS[1]
+  dlg:add_button(T("translate_to", label_of(t)), safe(on_translate), 3, 2, 1, 1)
+  dlg:add_button(T("more_btn"), safe(function() switch_mode(2) end), 4, 2, 1, 1)
+  w.loaded = dlg:add_label(T("loaded_none"), 1, 3, 4, 1)
+  w.status = dlg:add_label(T("simple_ready"), 1, 4, 4, 1)
+  w.auto = dlg:add_check_box(T("auto"), prefs.auto, 1, 5, 2, 1)
+  dlg:add_button(T("refresh"), safe(on_refresh), 3, 5, 1, 1)
+  dlg:add_button(T("close"), on_close, 4, 5, 1, 1)
+end
+
+local function build_advanced()
   dlg:add_label(T("title"), 1, 1, 1, 1)
   w.title = dlg:add_text_input("", 2, 1, 3, 1)
   dlg:add_label(T("season"), 1, 2, 1, 1)
@@ -1300,8 +1423,36 @@ local function show_dialog()
   w.style = dlg:add_check_box(T("style"), prefs.style, 4, 20, 1, 1)
   dlg:add_button(T("preview_btn"), safe(on_preview), 1, 21, 1, 1)
   dlg:add_button(T("undo_btn"), safe(on_undo), 2, 21, 1, 1)
+  dlg:add_button(T("simple_btn"), safe(function() switch_mode(1) end), 3, 21, 1, 1)
+end
+
+
+local function show_dialog(keep)
+  load_prefs()
+  ui = (UI_LANGS[prefs.ui] or UI_LANGS[1])[2]
+  dlg = vlc.dialog("SubHub " .. VERSION .. " - subtitle search")
+  if prefs.mode == 2 then build_advanced() else build_simple() end
   dlg:show()
-  prefill()
+  if not keep then prefill() end
+end
+
+-- Rebuild the window in the other mode. VLC cannot hide a widget, so the
+-- window is made again; the title, status and results stay.
+switch_mode = function(mode)
+  local title = w.title and w.title:get_text() or ""
+  local status = w.status and w.status:get_text() or ""
+  local loaded = w.loaded and w.loaded:get_text() or ""
+  save_prefs()
+  prefs.mode = mode
+  save_prefs()
+  dlg:delete()
+  dlg, w = nil, {}
+  show_dialog(true)
+  w.title:set_text(title)
+  w.status:set_text(status)
+  w.loaded:set_text(loaded)
+  render_results()
+  dlg:update()
 end
 
 -- ------------------------------------------------------- VLC callbacks ---
