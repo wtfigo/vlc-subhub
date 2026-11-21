@@ -1,0 +1,10 @@
+# SECURITY: secrets and local data
+.env
+*.pem
+*.key
+credentials.json
+subhub/data/
+subhub/python_path.txt
+*.log
+__pycache__/
+subhub/services.json
