@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.6.0"
+local VERSION = "0.6.1"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {

@@ -51,7 +51,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -147,6 +147,23 @@ class HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def network_message(reason) -> str:
+    """A clear message for a network error (no URL: it can contain a key)."""
+    import socket
+    import ssl
+    if isinstance(reason, socket.gaierror):
+        return "The site address was not found (DNS). The site may be closed or blocked."
+    if isinstance(reason, ConnectionRefusedError):
+        return "The site refused the connection."
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "The site did not answer in time."
+    if isinstance(reason, ssl.SSLError):
+        return "The secure connection (HTTPS) to the site failed."
+    if isinstance(reason, str) and "403" in reason:
+        return "The network blocked the connection (proxy or firewall)."
+    return f"Network error: {type(reason).__name__}"
+
+
 class Http:
     """Small HTTPS client with cookies, timeout and size limit."""
 
@@ -174,7 +191,7 @@ class Http:
             # SECURITY: do not include the URL. It can contain an API key.
             raise SubHubError(f"HTTP error {e.code}") from None
         except urllib.error.URLError as e:
-            raise SubHubError(f"Network error: {type(e.reason).__name__}") from None
+            raise SubHubError(network_message(e.reason)) from None
         except TimeoutError:
             raise SubHubError("The server did not answer in time") from None
         if len(body) > limit:

@@ -743,7 +743,20 @@ class NewSourceTests(unittest.TestCase):
         self.assertTrue(subhub_config.migrate(cfg))
         types = [s["type"] for s in cfg["services"]]
         self.assertEqual(types, ["wizdom", "podnapisi", "yify", "anthropic"])
+        self.assertFalse(next(s for s in cfg["services"] if s["type"] == "podnapisi")["enabled"])
         self.assertFalse(subhub_config.migrate(cfg))
+
+    def test_migration_v3_turns_off_podnapisi(self):
+        p = subhub_config.new_service("podnapisi")
+        p["id"] = "podnapisi"
+        cfg = {"version": 2, "services": [p]}
+        self.assertTrue(subhub_config.migrate(cfg))
+        self.assertFalse(p["enabled"])
+
+    def test_network_messages(self):
+        import socket
+        self.assertIn("DNS", subhub.network_message(socket.gaierror(11001, "x")))
+        self.assertIn("refused", subhub.network_message(ConnectionRefusedError()))
 
 
 class MaintenanceTests(unittest.TestCase):

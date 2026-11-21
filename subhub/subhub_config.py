@@ -78,7 +78,7 @@ TYPES: dict[str, dict] = {
         "fields": [],
         "required": [],
         "env": {},
-        "help": "No account needed. Uses the old XML search of podnapisi.net.",
+        "help": "No account needed. Off by default: podnapisi.net has been down since April 2026.",
     },
     "yify": {
         "label": "YIFY Subtitles (movies)",
@@ -259,6 +259,7 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
                   "anthropic"):
         svc = new_service(type_)
         svc["id"] = type_  # stable ids for the built-in services
+        svc["enabled"] = type_ not in OFF_BY_DEFAULT
         for field, var in TYPES[type_]["env"].items():
             value = env_value(var, dotenv)
             if not value:
@@ -272,7 +273,8 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
     return {"version": CONFIG_VERSION, "services": services}, imported
 
 
-CONFIG_VERSION = 2
+CONFIG_VERSION = 3
+OFF_BY_DEFAULT = {"podnapisi"}   # podnapisi.net is down since April 2026
 
 
 def migrate(cfg: dict) -> bool:
@@ -287,8 +289,14 @@ def migrate(cfg: dict) -> bool:
             if type_ not in ids:
                 svc = new_service(type_)
                 svc["id"] = type_
+                svc["enabled"] = type_ not in OFF_BY_DEFAULT
                 cfg["services"].insert(pos, svc)
                 pos += 1
+        changed = True
+    if version < 3:
+        for svc in cfg["services"]:
+            if svc.get("id") == "podnapisi":
+                svc["enabled"] = False      # site down; the user can turn it on again
         changed = True
     if changed:
         cfg["version"] = CONFIG_VERSION
