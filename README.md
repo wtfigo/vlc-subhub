@@ -23,6 +23,49 @@
 - **הסרה:** **Start ← SubHub ← Uninstall SubHub**, או **Uninstall SubHub.cmd**. המסיר שואל אם למחוק גם את המפתחות.
 - מתקדמים: `install.ps1 -WithSync` (מתקין את כלי הסנכרון בלי לשאול), `install.ps1 -Quiet` (בלי שאלות ובלי הורדות).
 
+## כלי סנכרון: ffmpeg + ffsubsync (התקנה ידנית)
+
+צריך אותם בשביל **Sync to audio**, ובשביל חילוץ כתובית מתוך הסרט ("In the video"). בלעדיהם, שאר SubHub עובד.
+המתקין מציע להתקין אותם. אם דילגת, התקן ידנית ב-PowerShell רגיל (בלי admin):
+
+1. התקן את ffmpeg. בחר דרך אחת:
+
+   ```powershell
+   scoop install ffmpeg
+   ```
+
+   או:
+
+   ```powershell
+   winget install -e --id Gyan.FFmpeg --scope user
+   ```
+
+   אחרי winget, סגור את PowerShell ופתח אותו שוב.
+
+2. בדוק שההתקנה הצליחה. אמורה להופיע שורה שמתחילה ב-`ffmpeg version`:
+
+   ```powershell
+   ffmpeg -version
+   ```
+
+3. התקן את ffsubsync עם אותו Python ש-SubHub משתמש בו:
+
+   ```powershell
+   & (Get-Content "$env:APPDATA\vlc\lua\extensions\subhub\python_path.txt") -m pip install --user --upgrade ffsubsync
+   ```
+
+4. הפעל מחדש את העוזר של SubHub, כדי שהוא יראה את ffmpeg. ודא שמופיעה ההודעה הירוקה "SubHub helper: on":
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:APPDATA\vlc\lua\extensions\subhub\autostart.ps1"
+   ```
+
+5. סגור את VLC ופתח אותו שוב.
+
+**בדיקה:** פתח סרט, טען כתובית, ולחץ **Sync to audio**. אחרי 30–60 שניות לחץ **Refresh**.
+
+**אבטחה:** scoop ו-winget מורידים מהמאגרים הרשמיים שלהם, עם בדיקת checksum. pip מתקין מ-PyPI, רק למשתמש שלך (`--user`). אל תריץ סקריפט התקנה מאתר לא מוכר.
+
 ## מסך ההגדרות (Settings)
 
 - טבלה של כל השירותים. הסדר בטבלה הוא סדר העדיפות בחיפוש.
@@ -63,7 +106,7 @@
 
 - **שפת ממשק:** אנגלית או עברית (רשימה בשורה התחתונה). השינוי חל בפתיחה הבאה.
 - **שורת "נטען":** מראה איזו כתובית טעונה ומאיזה מקור.
-- **עוזר ברקע:** כשהחלון נפתח, עולה תהליך Python אחד ברקע. אין חלון שחור בכל חיפוש. חיפוש ארוך ממשיך ברקע, ולוחצים על **Refresh** כדי לראות תוצאות. העוזר נסגר לבד אחרי 15 דקות בלי שימוש.
+- **עוזר ברקע:** תהליך Python אחד (pythonw.exe, בלי חלון) עולה מוסתר בכניסה ל-Windows ונשאר פעיל (`autostart.ps1`). כך VLC לא צריך להפעיל אותו, ולא מופיע חלון שחור. חיפוש ארוך ממשיך ברקע, ולוחצים על **Refresh** כדי לראות תוצאות. בלי autostart, VLC מפעיל את העוזר בפעם הראשונה (חלון שחור לרגע), והוא נשאר פעיל.
 
 ## תזמון
 
@@ -166,6 +209,10 @@
 | Wizdom לא מחזיר תוצאות | הקלד IMDb id (למשל `tt1375666`) בשדה IMDb. |
 | Ktuvit login failed | השתמש בסיסמה המוצפנת מכלי המפתחים, לא בסיסמה הרגילה. |
 | התוסף לא מופיע בתפריט | בדוק שהקובץ `subhub.lua` נמצא ב-`%APPDATA%\vlc\lua\extensions`, והפעל מחדש את VLC. |
+| "ffmpeg was not found" / Sync לא עובד | התקן לפי **כלי סנכרון** למעלה, הפעל מחדש את העוזר (`autostart.ps1`) ואת VLC. |
+| חלון שחור מופיע לרגע | העוזר לא רץ. הרץ את `autostart.ps1` (ראה **כלי סנכרון**, צעד 4). |
+| "The helper did not answer in time" | ודא שהגרסה 0.7.5 ומעלה. אם זה חוזר, שלח את `subhub\data\subhub.log`. |
+| "Unexpected error" | הפרטים ב-`%APPDATA%\vlc\lua\extensions\subhub\data\subhub.log`. |
 
 ## בדיקות
 
