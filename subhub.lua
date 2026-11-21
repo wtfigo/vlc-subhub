@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.5.0"
+local VERSION = "0.6.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -92,6 +92,19 @@ local STR = {
     ui_next = "The interface language changes the next time you open SubHub.",
     blocked = "This VLC build blocks: %s. SubHub cannot run the helper.",
     err = "Error: %s",
+    sync = "Sync to audio", minus = "-0.5 s", plus = "+0.5 s", savetiming = "Save timing",
+    no_sub = "Load a subtitle with SubHub first.",
+    offset = "Subtitle offset: %+.1f s (not saved yet). Click Save timing to keep it.",
+    timing_saved = "Saved: the subtitle moved by %+.1f s.",
+    timing_zero = "The offset is 0. Nothing to save.",
+    shifted = "Moved the subtitle by %+.1f s and saved it.",
+    sync_started = "Syncing the subtitle to the audio in the background (can take a few minutes). Click Refresh.",
+    sync_starting = "Sync is starting... Click Refresh again in a few seconds.",
+    sync_running = "Syncing to the audio... Click Refresh again later.",
+    sync_done = "Synced to the audio and loaded: %s",
+    sync_failed = "Sync failed: %s",
+    update = "New version %s is ready%s. Run install.ps1 to update.",
+    update_in = " in %s",
   },
   he = {
     title = "כותרת:", season = "עונה:", episode = "פרק:", languages = "שפות:",
@@ -134,6 +147,19 @@ local STR = {
     ui_next = "שפת הממשק תשתנה בפעם הבאה שתפתח את SubHub.",
     blocked = "גרסת VLC הזו חוסמת: %s. SubHub לא יכול להפעיל את העוזר.",
     err = "שגיאה: %s",
+    sync = "סנכרון לקול", minus = "-0.5 שנ'", plus = "+0.5 שנ'", savetiming = "שמירת תזמון",
+    no_sub = "טען קודם כתובית דרך SubHub.",
+    offset = "הזזת כתובית: %+.1f שנ' (עוד לא נשמר). לחץ על שמירת תזמון כדי לשמור.",
+    timing_saved = "נשמר: הכתובית זזה ב-%+.1f שנ'.",
+    timing_zero = "ההזזה היא 0. אין מה לשמור.",
+    shifted = "הכתובית זזה ב-%+.1f שנ' ונשמרה.",
+    sync_started = "מסנכרן את הכתובית לקול ברקע (יכול לקחת כמה דקות). לחץ על רענון.",
+    sync_starting = "הסנכרון מתחיל... לחץ שוב על רענון בעוד כמה שניות.",
+    sync_running = "מסנכרן לקול... לחץ שוב על רענון אחר כך.",
+    sync_done = "סונכרן לקול ונטען: %s",
+    sync_failed = "הסנכרון נכשל: %s",
+    update = "גרסה חדשה %s מוכנה%s. הרץ את install.ps1 כדי לעדכן.",
+    update_in = " ב-%s",
   },
 }
 
@@ -150,6 +176,7 @@ local pending_search = nil    -- request id of a search that runs in the backgro
 local pending_confirm = nil   -- { key, path, lang, t } waiting for the second Translate click
 local last_download = nil     -- { path, lang } of the last downloaded subtitle
 local last_auto_uri = nil
+local current_sub = nil       -- path of the subtitle that SubHub loaded last
 
 -- VLC 3.0.24 scans extensions in a restricted Lua environment: globals
 -- such as pcall and package are missing at scan time. An error at the top
@@ -185,6 +212,7 @@ local function data_dir() return join(ext_dir(), "data") end
 local function queue_dir() return join(data_dir(), "queue") end
 local function script_path() return join(ext_dir(), "subhub.py") end
 local function status_file() return join(data_dir(), "translate_status.txt") end
+local function sync_file() return join(data_dir(), "sync_status.txt") end
 local function prefs_path() return join(data_dir(), "prefs.txt") end
 
 local function file_exists(path)
@@ -565,7 +593,10 @@ local function apply_search(records, prefix)
   text = text .. "."
   if #warnings > 0 then text = text .. T("notes") .. table.concat(warnings, " | ") end
   set_status((prefix or "") .. text)
-  if existing then set_loaded(T("loaded_existing", basename(existing))) end
+  if existing then
+    set_loaded(T("loaded_existing", basename(existing)))
+    current_sub = current_sub or existing
+  end
   return existing
 end
 
@@ -622,6 +653,7 @@ local function download_and_load(r, prefix)
   local path, err = download(r)
   if not path then set_status(prefix .. T("download_failed", tostring(err))) return nil end
   last_download = { path = path, lang = r.lang }
+  current_sub = path
   load_subtitle(path)
   set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path))
   set_loaded(T("loaded", r.site, r.lang:upper(), r.release))
@@ -753,6 +785,7 @@ local function check_translation()
     return T("tr_running", s[2] or "")
   elseif s[1] == "DONE" then
     load_subtitle(s[2])
+    current_sub = s[2]
     os.remove(status_file())
     local note = (s[3] and s[3] ~= "") and ("  (" .. s[3] .. ")") or ""
     set_loaded(T("loaded_translation", basename(s[2])))
@@ -762,6 +795,109 @@ local function check_translation()
     return T("tr_failed", s[2] or "")
   end
   return T("tr_unclear")
+end
+
+-- --------------------------------------------------------------- timing ---
+-- The +/- buttons change VLC's live subtitle delay (spu-delay, microseconds).
+-- "Save timing" writes the delay into the .srt file. If this VLC build does not
+-- give spu-delay to extensions, the buttons change the file directly.
+
+local function input_obj()
+  if vlc.object and vlc.object.input then return vlc.object.input() end
+  return nil
+end
+
+local function get_delay()
+  local inp = input_obj()
+  if not (inp and pcall) then return nil end
+  local ok, v = pcall(vlc.var.get, inp, "spu-delay")
+  if ok and type(v) == "number" then return v end
+  return nil
+end
+
+local function set_delay(us)
+  local inp = input_obj()
+  if not (inp and pcall) then return false end
+  return (pcall(vlc.var.set, inp, "spu-delay", us))
+end
+
+local function shift_file(ms)
+  local records, err = call({ action = "shift", path = current_sub, ms = tostring(ms) }, 15)
+  if not records then return false, err end
+  for _, f in ipairs(records) do
+    if f[1] == "ERR" then return false, f[2] end
+    if f[1] == "OK" then return true end
+  end
+  return false, "Unknown answer from the helper"
+end
+
+local function on_shift(seconds)
+  if not current_sub then set_status(T("no_sub")) return end
+  local d = get_delay()
+  if d and set_delay(d + seconds * 1000000) then
+    set_status(T("offset", (d + seconds * 1000000) / 1000000))
+    return
+  end
+  local ok, err = shift_file(math.floor(seconds * 1000))
+  if not ok then set_status(T("err", tostring(err))) return end
+  load_subtitle(current_sub)
+  set_status(T("shifted", seconds))
+end
+
+local function on_save_timing()
+  if not current_sub then set_status(T("no_sub")) return end
+  local d = get_delay() or 0
+  if d == 0 then set_status(T("timing_zero")) return end
+  local ok, err = shift_file(math.floor(d / 1000))
+  if not ok then set_status(T("err", tostring(err))) return end
+  set_delay(0)
+  load_subtitle(current_sub)
+  set_status(T("timing_saved", d / 1000000))
+end
+
+local function on_sync()
+  if not current_sub then set_status(T("no_sub")) return end
+  local f = io.open(sync_file(), "wb")
+  if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
+  local req = { action = "sync", path = current_sub, media_uri = current_uri() }
+  if ensure_helper() then
+    local id, err = submit(req)
+    if not id then set_status(err) return end
+  else
+    req.work_dir = data_dir()
+    req_counter = req_counter + 1
+    local rp = join(data_dir(), string.format("req_%d_%d.json", os.time(), req_counter))
+    local rf = io.open(rp, "wb")
+    if not rf then set_status("Cannot write the request file") return end
+    rf:write(json_obj(req))
+    rf:close()
+    launch_detached(script_path(), " --request " .. quote(rp))
+  end
+  set_status(T("sync_started"))
+end
+
+local function check_sync()
+  local f = io.open(sync_file(), "rb")
+  if not f then return nil end
+  local line = f:read("*l") or ""
+  f:close()
+  local s = split_tabs(line:gsub("\r$", ""))
+  if s[1] == "STARTING" then
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
+    return T("sync_starting")
+  elseif s[1] == "RUNNING" then
+    return T("sync_running")
+  elseif s[1] == "DONE" then
+    os.remove(sync_file())
+    set_delay(0)
+    load_subtitle(s[2])
+    current_sub = s[2]
+    return T("sync_done", basename(s[2]))
+  elseif s[1] == "ERROR" then
+    os.remove(sync_file())
+    return T("sync_failed", s[2] or "")
+  end
+  return nil
 end
 
 -- Refresh: show finished search results and load a finished translation.
@@ -779,6 +915,8 @@ local function on_refresh()
   end
   local tr = check_translation()
   if tr then texts[#texts + 1] = tr end
+  local sy = check_sync()
+  if sy then texts[#texts + 1] = sy end
   if #texts == 0 then texts[1] = T("nothing_pending") end
   set_status(table.concat(texts, "   "))
 end
@@ -839,6 +977,10 @@ local function show_dialog()
   w.ui = dlg:add_dropdown(3, 18, 1, 1)
   fill_dropdown(w.ui, UI_LANGS, prefs.ui)
   dlg:add_button(T("close"), on_close, 4, 18, 1, 1)
+  dlg:add_button(T("sync"), safe(on_sync), 1, 19, 1, 1)
+  dlg:add_button(T("minus"), safe(function() on_shift(-0.5) end), 2, 19, 1, 1)
+  dlg:add_button(T("plus"), safe(function() on_shift(0.5) end), 3, 19, 1, 1)
+  dlg:add_button(T("savetiming"), safe(on_save_timing), 4, 19, 1, 1)
   dlg:show()
   prefill()
 end
@@ -878,6 +1020,15 @@ function activate()
   end
   safe(ensure_helper)()     -- start the background helper once
   safe(run_auto)()
+  safe(function()
+    local records = call({ action = "update_check" }, 3)
+    for _, f in ipairs(records or {}) do
+      if f[1] == "UPD" then
+        local where = (f[3] and f[3] ~= "") and T("update_in", f[3]) or ""
+        set_status(w.status:get_text() .. "   " .. T("update", f[2] or "?", where))
+      end
+    end
+  end)()
 end
 
 function deactivate()
@@ -890,7 +1041,7 @@ function deactivate()
     dlg:delete()
   end
   dlg, w, results = nil, {}, {}
-  last_auto_uri, pending_search, pending_confirm = nil, nil, nil
+  last_auto_uri, pending_search, pending_confirm, current_sub = nil, nil, nil, nil
 end
 
 function close()

@@ -3,6 +3,7 @@
 All network calls are replaced by a fake HTTP client. Test data is invented.
 """
 import io
+import os
 import json
 import sys
 import time
@@ -670,3 +671,116 @@ class ServeTests(unittest.TestCase):
             t0 = time.time()
             subhub.serve(work, poll=0.01)
             self.assertLess(time.time() - t0, 2)
+
+
+class TimingTests(unittest.TestCase):
+    def test_shift(self):
+        out = subhub.shift_srt(SRT, 1500)
+        self.assertIn("00:00:02,500 --> 00:00:03,500", out)
+        back = subhub.shift_srt(SRT, -5000)
+        self.assertIn("00:00:00,000 --> 00:00:00,000", back)   # stops at zero
+
+    def test_shift_action_in_place(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "Movie.srt"
+            p.write_text(SRT, encoding="utf-8")
+            old = sys.stdout
+            sys.stdout = io.StringIO()
+            try:
+                subhub.action_shift({"path": str(p), "ms": "-500"}, FakeHttp({}), Path(d))
+            finally:
+                sys.stdout = old
+            self.assertIn("00:00:00,500 --> 00:00:01,500", p.read_text(encoding="utf-8-sig"))
+
+    def test_sync_reports_missing_tools(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"x")
+            sub = Path(d) / "Movie.srt"
+            sub.write_text(SRT, encoding="utf-8")
+            old_has, old_ff = subhub.has_ffsubsync, subhub.find_ffmpeg
+            try:
+                subhub.has_ffsubsync = lambda: False
+                with self.assertRaisesRegex(subhub.SubHubError, "WithSync"):
+                    subhub.action_sync({"path": str(sub), "media_uri": video.as_uri()}, FakeHttp({}), Path(d))
+                subhub.has_ffsubsync = lambda: True
+                subhub.find_ffmpeg = lambda: ""
+                with self.assertRaisesRegex(subhub.SubHubError, "scoop install ffmpeg"):
+                    subhub.action_sync({"path": str(sub), "media_uri": video.as_uri()}, FakeHttp({}), Path(d))
+            finally:
+                subhub.has_ffsubsync, subhub.find_ffmpeg = old_has, old_ff
+
+
+class NewSourceTests(unittest.TestCase):
+    def test_yify(self):
+        page = ('<tr><td>44</td><td>English</td><td><a href="/subtitles/inception-2010-english-yify-1">'
+                '<span>subtitle</span> Inception.2010.720p.BrRip.x264.YIFY</a></td></tr>'
+                '<tr><td><a href="https://yifysubtitles.ch/subtitles/inception-2010-arabic-yify-2">'
+                'subtitle Inception.Ar</a></td></tr>'
+                '<a href="/subtitles/inception-2010-brazilian-portuguese-yify-3">x</a>')
+        http = FakeHttp({"https://yifysubtitles.ch/movie-imdb/tt1375666": page})
+        res = subhub.YifySubtitles(http).search(subhub.Query(imdb="tt1375666", languages=["en", "pt"]))
+        self.assertEqual([(r.lang, r.release, r.ref["slug"]) for r in res], [
+            ("en", "Inception.2010.720p.BrRip.x264.YIFY", "inception-2010-english-yify-1"),
+            ("pt", "x", "inception-2010-brazilian-portuguese-yify-3")])
+        self.assertEqual(subhub.YifySubtitles(http).search(
+            subhub.Query(imdb="tt1375666", season=1, episode=1, languages=["en"])), [])
+
+    def test_podnapisi_xml(self):
+        xml = (b"<results><pagination><results>1</results></pagination>"
+               b"<subtitle><pid>AbC1</pid><title>Inception</title><release>Inception.2010.1080p.BluRay"
+               b" Other.Release</release><flags>nh</flags><downloads>77</downloads></subtitle>"
+               b"<subtitle><pid>bad/pid</pid></subtitle></results>")
+        res = subhub.Podnapisi(FakeHttp({})).parse_xml(xml, "en")
+        self.assertEqual([(r.ref["pid"], r.release, r.hi, r.downloads) for r in res],
+                         [("AbC1", "Inception.2010.1080p.BluRay", True, 77)])
+        with self.assertRaises(subhub.SubHubError):
+            subhub.Podnapisi(FakeHttp({})).parse_xml(b'<!DOCTYPE x [<!ENTITY a "b">]><x/>', "en")
+
+    def test_migration_adds_new_sources(self):
+        cfg = {"version": 1, "services": [subhub_config.new_service("wizdom"),
+                                          subhub_config.new_service("anthropic")]}
+        self.assertTrue(subhub_config.migrate(cfg))
+        types = [s["type"] for s in cfg["services"]]
+        self.assertEqual(types, ["wizdom", "podnapisi", "yify", "anthropic"])
+        self.assertFalse(subhub_config.migrate(cfg))
+
+
+class MaintenanceTests(unittest.TestCase):
+    def test_update_check_from_install_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "repo"
+            src.mkdir()
+            (src / "VERSION").write_text("9.9.0\n")
+            work = Path(d) / "data"
+            work.mkdir()
+            (work / "install_source.txt").write_text(str(src))
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                subhub.action_update_check({}, FakeHttp({}), work)
+                subhub.action_update_check({}, FakeHttp({}), work)   # second time: from the daily stamp
+            finally:
+                sys.stdout = old
+            self.assertEqual(buf.getvalue().count("UPD\t9.9.0"), 2)
+
+    def test_log_rotation(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "subhub.log"
+            log.write_text("x" * (subhub.MAX_LOG + 10))
+            subhub.log_error(Path(d), subhub.SubHubError("new"))
+            self.assertTrue((Path(d) / "subhub.log.1").is_file())
+            self.assertLess(log.stat().st_size, 1000)
+
+    def test_cleanup(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "queue"
+            q.mkdir()
+            old, new = q / "old.out", q / "new.out"
+            old.write_text("x")
+            new.write_text("x")
+            t = time.time() - 3 * 86400
+            os.utime(old, (t, t))
+            subhub.cleanup(Path(d))
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists())

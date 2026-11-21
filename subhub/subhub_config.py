@@ -72,6 +72,22 @@ TYPES: dict[str, dict] = {
         "env": {},
         "help": "No account needed.",
     },
+    "podnapisi": {
+        "label": "Podnapisi (experimental)",
+        "url": "https://www.podnapisi.net",
+        "fields": [],
+        "required": [],
+        "env": {},
+        "help": "No account needed. Uses the old XML search of podnapisi.net.",
+    },
+    "yify": {
+        "label": "YIFY Subtitles (movies)",
+        "url": "https://yifysubtitles.ch",
+        "fields": [],
+        "required": [],
+        "env": {},
+        "help": "No account needed. Movies only, needs an IMDb id (found through OpenSubtitles or SubDL).",
+    },
     "generic": {
         "label": "Generic site (URL template)",
         "url": "",
@@ -239,7 +255,8 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
     """
     dotenv = read_dotenv() if dotenv is None else dotenv
     services, imported = [], False
-    for type_ in ("opensubtitles", "subdl", "wizdom", "ktuvit", "subtitlecat", "anthropic"):
+    for type_ in ("opensubtitles", "subdl", "wizdom", "ktuvit", "subtitlecat", "podnapisi", "yify",
+                  "anthropic"):
         svc = new_service(type_)
         svc["id"] = type_  # stable ids for the built-in services
         for field, var in TYPES[type_]["env"].items():
@@ -252,7 +269,30 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
             else:
                 svc[field] = value
         services.append(svc)
-    return {"version": 1, "services": services}, imported
+    return {"version": CONFIG_VERSION, "services": services}, imported
+
+
+CONFIG_VERSION = 2
+
+
+def migrate(cfg: dict) -> bool:
+    """Add services that new versions bring. Return True when cfg changed."""
+    changed = False
+    version = int(cfg.get("version") or 1)
+    if version < 2:
+        ids = {s.get("id") for s in cfg["services"]}
+        pos = next((i for i, s in enumerate(cfg["services"]) if s.get("type") == "anthropic"),
+                   len(cfg["services"]))
+        for type_ in ("podnapisi", "yify"):
+            if type_ not in ids:
+                svc = new_service(type_)
+                svc["id"] = type_
+                cfg["services"].insert(pos, svc)
+                pos += 1
+        changed = True
+    if changed:
+        cfg["version"] = CONFIG_VERSION
+    return changed
 
 
 def set_secret(svc: dict, field: str, value: str) -> None:
@@ -376,6 +416,11 @@ def load(path: Path | None = None, create: bool = True) -> tuple[dict, bool]:
             raise ConfigError("services.json is damaged. Rename it and open Settings again.") from None
         if not isinstance(cfg, dict) or not isinstance(cfg.get("services"), list):
             raise ConfigError("services.json has an unexpected format")
+        if migrate(cfg) and create:
+            try:
+                save(cfg, path)
+            except (OSError, ConfigError):
+                pass  # use the migrated config in memory
         return cfg, False
     cfg, imported = default_config()
     if create:

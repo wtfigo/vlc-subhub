@@ -34,7 +34,9 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -49,7 +51,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -57,6 +59,8 @@ MAX_DOWNLOAD = 10 * 1024 * 1024    # 10 MB, one HTTP response
 MAX_SUB_FILE = 5 * 1024 * 1024     # 5 MB, one subtitle file inside a zip
 MAX_ZIP_MEMBERS = 300
 MAX_RESULTS = 80
+MAX_LOG = 1024 * 1024              # 1 MB, then subhub.log -> subhub.log.1
+CACHE_DAYS = 120                   # translation cache files older than this are removed
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LANG_RE = re.compile(r"^[a-z]{2}(-[a-z0-9]{2,4})?$")
@@ -106,7 +110,10 @@ def log_error(work_dir: Path | None, exc: BaseException) -> None:
         work_dir.mkdir(parents=True, exist_ok=True)
         tb = "".join(traceback.format_exception_only(type(exc), exc)).strip()
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {redact(tb)}\n"
-        with open(work_dir / "subhub.log", "a", encoding="utf-8") as f:
+        log = work_dir / "subhub.log"
+        if log.is_file() and log.stat().st_size > MAX_LOG:
+            os.replace(log, work_dir / "subhub.log.1")   # keep one old log
+        with open(log, "a", encoding="utf-8") as f:
             f.write(line)
     except OSError:
         pass
@@ -751,6 +758,104 @@ class SubtitleCat(Source):
         return self.http.request(self.base + path)
 
 
+YIFY_LANGS = {
+    "english": "en", "hebrew": "he", "arabic": "ar", "russian": "ru", "french": "fr",
+    "spanish": "es", "german": "de", "italian": "it", "portuguese": "pt", "brazilian-portuguese": "pt",
+    "turkish": "tr", "dutch": "nl", "polish": "pl", "romanian": "ro", "hungarian": "hu",
+    "ukrainian": "uk", "greek": "el", "persian": "fa", "farsi-persian": "fa",
+}
+
+
+class YifySubtitles(Source):
+    """yifysubtitles.ch: movies only, by IMDb id. No API: reads the HTML list."""
+    type_ = "yify"
+    needs_imdb = True
+    LINK_RE = re.compile(r'<a[^>]+href="(?:https?://[A-Za-z0-9.-]+)?/subtitles/([a-z0-9-]+)"[^>]*>(.*?)</a>',
+                         re.S | re.I)
+
+    @staticmethod
+    def lang_of(slug: str) -> str:
+        # Slug: <title>-<year>-<language>-yify-<id>
+        m = re.match(r"^(.*)-yify-\d+$", slug)
+        if not m:
+            return ""
+        parts = m.group(1).split("-")
+        for n in (2, 1):                 # "brazilian-portuguese" before "portuguese"
+            key = "-".join(parts[-n:])
+            if key in YIFY_LANGS:
+                return YIFY_LANGS[key]
+        return ""
+
+    def search(self, q: Query) -> list[Result]:
+        if q.is_episode or not q.imdb:
+            return []
+        page = self.http.get_text(f"{self.base}/movie-imdb/{q.imdb}")
+        out, seen = [], set()
+        for slug, inner in self.LINK_RE.findall(page):
+            lang = self.lang_of(slug)
+            if slug in seen or lang not in q.languages:
+                continue
+            seen.add(slug)
+            text = html.unescape(re.sub(r"<[^>]+>", " ", inner))
+            release = re.sub(r"\s+", " ", re.sub(r"^\s*subtitle\s+", "", text, flags=re.I)).strip()
+            out.append(Result(self.name, lang, release or slug, {"slug": slug}))
+        return out
+
+    def download(self, ref: dict) -> bytes:
+        slug = str(ref.get("slug") or "")
+        if not re.fullmatch(r"[a-z0-9-]{3,200}", slug):
+            raise SubHubError("Invalid YIFY subtitle id")
+        return self.http.request(f"{self.base}/subtitle/{slug}.zip")
+
+
+class Podnapisi(Source):
+    """podnapisi.net, old XML search. Experimental: the site may change it."""
+    type_ = "podnapisi"
+
+    def search(self, q: Query) -> list[Result]:
+        if not q.title:
+            return []
+        out = []
+        for lang in q.languages[:3]:
+            params = {"sXML": 1, "sL": lang, "sK": q.title}
+            if q.year:
+                params["sY"] = q.year
+            if q.is_episode:
+                params.update(sTS=q.season, sTE=q.episode)
+            body = self.http.request(f"{self.base}/subtitles/search/old?{urllib.parse.urlencode(params)}",
+                                     limit=2 * 1024 * 1024)
+            out += self.parse_xml(body, lang)
+        return out
+
+    def parse_xml(self, body: bytes, lang: str) -> list[Result]:
+        import xml.etree.ElementTree as ET
+        # SECURITY: ElementTree does not resolve external entities. Reject DTDs anyway.
+        if b"<!DOCTYPE" in body[:2000] or b"<!ENTITY" in body[:5000]:
+            raise SubHubError("Podnapisi sent an unexpected document")
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            raise SubHubError("Podnapisi sent data in an unexpected format") from None
+        out = []
+        for sub in root.iter("subtitle"):
+            pid = (sub.findtext("pid") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", pid):
+                continue
+            release = (sub.findtext("release") or sub.findtext("title") or "Podnapisi").strip()
+            release = release.split()[0] if release else "Podnapisi"
+            flags = sub.findtext("flags") or ""
+            downloads = sub.findtext("downloads") or "0"
+            out.append(Result(self.name, lang, release, {"pid": pid},
+                              int(downloads) if downloads.isdigit() else 0, hi="n" in flags))
+        return out
+
+    def download(self, ref: dict) -> bytes:
+        pid = str(ref.get("pid") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", pid):
+            raise SubHubError("Invalid Podnapisi subtitle id")
+        return self.http.request(f"{self.base}/subtitles/{pid}/download?container=zip")
+
+
 def dig(obj, path: str):
     """Follow a dot path (a.b.0.c) in parsed JSON. Return None if missing."""
     if not path:
@@ -864,7 +969,8 @@ class Generic(Source):
         return self.http.request(url, headers=self._auth())
 
 
-TYPE_CLASSES = {c.type_: c for c in (OpenSubtitles, SubDL, Wizdom, Ktuvit, SubtitleCat, Generic)}
+TYPE_CLASSES = {c.type_: c for c in (OpenSubtitles, SubDL, Wizdom, Ktuvit, SubtitleCat,
+                                       Podnapisi, YifySubtitles, Generic)}
 
 
 def load_config() -> dict:
@@ -1413,11 +1519,11 @@ def action_download(req: dict, http: Http, work_dir: Path) -> None:
     emit("OK", path)
 
 
-def write_status(work_dir: Path, *fields) -> None:
+def write_status(work_dir: Path, *fields, name: str = "translate_status.txt") -> None:
     work_dir.mkdir(parents=True, exist_ok=True)
-    tmp = work_dir / "translate_status.tmp"
+    tmp = work_dir / (name + ".tmp")
     tmp.write_text("\t".join(re.sub(r"[\t\r\n]+", " ", str(f)) for f in fields) + "\n", encoding="utf-8")
-    os.replace(tmp, work_dir / "translate_status.txt")
+    os.replace(tmp, work_dir / name)
 
 
 def _translate_source(req: dict) -> tuple[str, Path, str]:
@@ -1502,9 +1608,157 @@ def test_service(svc: dict, http: Http | None = None) -> str:
     return f"OK. {len(results)} results. First: [{results[0].lang}] {results[0].release[:80]}"
 
 
+# ------------------------------------------------------------------ timing
+
+TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})")
+
+
+def shift_srt(text: str, ms: int) -> str:
+    """Move every cue by ms milliseconds (negative = earlier). Times stop at 0."""
+    def fix(m: re.Match) -> str:
+        h, mi, se, mse = (int(x) for x in m.groups())
+        t = max(0, ((h * 60 + mi) * 60 + se) * 1000 + mse + ms)
+        return f"{t // 3600000:02d}:{t // 60000 % 60:02d}:{t // 1000 % 60:02d},{t % 1000:03d}"
+    cues = parse_srt(text)
+    for c in cues:
+        c.timing = TIME_RE.sub(fix, c.timing)
+    return compose_srt(cues)
+
+
+def _sub_path(req: dict) -> Path:
+    path = Path(str(req.get("path") or ""))
+    if path.suffix.lower() != ".srt" or not path.is_file():
+        raise SubHubError("This works only with a downloaded .srt subtitle")
+    if path.stat().st_size > MAX_SUB_FILE:
+        raise SubHubError("The subtitle file is too large")
+    return path
+
+
+def overwrite_text(path: Path, text: str) -> None:
+    # Write in place: VLC may hold the file open (see write_output).
+    payload = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
+    with open(path, "wb") as f:
+        f.write(payload)
+
+
+def action_shift(req: dict, http: Http, work_dir: Path) -> None:
+    path = _sub_path(req)
+    try:
+        ms = int(str(req.get("ms") or "0"))
+    except ValueError:
+        raise SubHubError("Invalid offset") from None
+    if abs(ms) > 3_600_000:
+        raise SubHubError("The offset is too large")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    overwrite_text(path, shift_srt(text, ms))
+    emit("OK", path)
+
+
+def find_ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    # VLC may run with an old PATH: also look where scoop and winget put ffmpeg.
+    for candidate in (Path.home() / "scoop" / "shims" / "ffmpeg.exe",
+                      Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def has_ffsubsync() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("ffsubsync") is not None
+
+
+def action_sync(req: dict, http: Http, work_dir: Path) -> None:
+    """Background job: align the subtitle to the audio with ffsubsync."""
+    name = "sync_status.txt"
+    sub = _sub_path(req)
+    video = uri_to_path(str(req.get("media_uri") or ""))
+    if video is None or not video.is_file():
+        raise SubHubError("Sync needs a local video file")
+    if not has_ffsubsync():
+        raise SubHubError("ffsubsync is not installed. Run: install.ps1 -WithSync")
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise SubHubError("ffmpeg is not installed. Run: scoop install ffmpeg")
+    write_status(work_dir, "RUNNING", "", name=name)
+    out = work_dir / "sync_out.srt"
+    env_vars = dict(os.environ)
+    env_vars["PATH"] = str(Path(ffmpeg).parent) + os.pathsep + env_vars.get("PATH", "")
+    # SECURITY: argument list, no shell. The paths come from VLC and our own folder.
+    cmd = [sys.executable, "-c", "import sys; from ffsubsync.ffsubsync import main; sys.exit(main())",
+           str(video), "-i", str(sub), "-o", str(out)]
+    flags = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=900, env=env_vars,
+                              creationflags=flags)
+    except subprocess.TimeoutExpired:
+        raise SubHubError("Sync took more than 15 minutes and was stopped") from None
+    if proc.returncode != 0 or not out.is_file():
+        log_error(work_dir, RuntimeError(proc.stderr.decode("utf-8", "replace")[-500:]))
+        raise SubHubError("ffsubsync could not sync this subtitle (see subhub.log)")
+    overwrite_text(sub, out.read_text(encoding="utf-8-sig", errors="replace"))
+    out.unlink()
+    write_status(work_dir, "DONE", sub, "", name=name)
+    emit("OK", sub)
+
+
+# ------------------------------------------------------------- update check
+
+def parse_version(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def action_update_check(req: dict, http: Http, work_dir: Path) -> None:
+    """Once a day: is there a newer version in the install folder (your Git clone)?"""
+    stamp = work_dir / "update_check.txt"
+    today = time.strftime("%Y-%m-%d")
+    if stamp.is_file() and not req.get("force"):
+        day, _, latest = stamp.read_text(encoding="utf-8").strip().partition("\t")
+        if day == today:
+            if latest and parse_version(latest) > parse_version(VERSION):
+                emit("UPD", latest, "")
+            return
+    latest, where = "", ""
+    src_file = work_dir / "install_source.txt"
+    if src_file.is_file():
+        src = Path(src_file.read_text(encoding="utf-8-sig").strip())
+        vfile = src / "VERSION"
+        if vfile.is_file():
+            latest, where = vfile.read_text(encoding="utf-8-sig").strip()[:20], str(src)
+    url = str(load_config().get("update_url") or "")
+    if url.lower().startswith("https://"):
+        try:
+            remote = http.request(url, limit=1000).decode("utf-8", "replace").strip()[:20]
+            if parse_version(remote) > parse_version(latest or "0"):
+                latest, where = remote, url
+        except SubHubError:
+            pass
+    stamp.write_text(f"{today}\t{latest}\n", encoding="utf-8")
+    if latest and parse_version(latest) > parse_version(VERSION):
+        emit("UPD", latest, where)
+
+
+def cleanup(work_dir: Path) -> None:
+    """Remove old cache files and leftovers in the queue."""
+    now = time.time()
+    for folder, max_age in ((work_dir / "cache", CACHE_DAYS * 86400), (work_dir / "queue", 86400)):
+        if not folder.is_dir():
+            continue
+        for f in folder.iterdir():
+            try:
+                if f.is_file() and f.name != "stop" and now - f.stat().st_mtime > max_age:
+                    f.unlink()
+            except OSError:
+                pass
+
+
 ACTIONS = {"search": lambda r, h, w: action_search(r, h),
            "download": action_download, "translate": action_translate,
-           "estimate": action_estimate}
+           "estimate": action_estimate, "shift": action_shift, "sync": action_sync,
+           "update_check": action_update_check}
 
 
 def run_request(req: dict, work_dir: Path) -> bool:
@@ -1520,12 +1774,15 @@ def run_request(req: dict, work_dir: Path) -> bool:
         log_error(work_dir, e)
         if action == "translate":
             write_status(work_dir, "ERROR", str(e))
+        if action == "sync":
+            write_status(work_dir, "ERROR", str(e), name="sync_status.txt")
         emit("ERR", str(e))
     except Exception as e:  # noqa: BLE001
         # SECURITY: show a generic message. Details go to the local log only.
         log_error(work_dir, e)
-        if action == "translate":
-            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log")
+        if action in ("translate", "sync"):
+            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log",
+                         name="translate_status.txt" if action == "translate" else "sync_status.txt")
         emit("ERR", "Unexpected error. See subhub.log in the SubHub data folder")
     return False
 
@@ -1560,6 +1817,7 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
     last_work = time.time()
     loops = 0
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    cleanup(work_dir)
 
     def handle(job: Path) -> None:
         _TLS.out = []
@@ -1570,8 +1828,8 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
                 emit("ERR", "The request file is not valid")
             else:
                 run_request(req, Path(str(req.get("work_dir") or work_dir)))
-                if req.get("action") == "translate":
-                    return       # the result is in translate_status.txt
+                if req.get("action") in ("translate", "sync"):
+                    return       # the result is in the status file
             write_atomic(job.with_suffix(".out"), "\n".join(_TLS.out) + "\n")
         finally:
             _TLS.out = None

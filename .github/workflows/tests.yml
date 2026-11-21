@@ -1,0 +1,57 @@
+# Run the SubHub tests on every push and pull request.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12", "3.14"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests (no network, fake HTTP)
+        run: python -m unittest discover -s tests -v
+
+  lua:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.2
+        run: sudo apt-get update && sudo apt-get install -y lua5.2
+      - name: Syntax check
+        run: luac5.2 -p subhub.lua
+      - name: Load like VLC 3.0.24 does (no pcall, no package at scan time)
+        run: |
+          lua5.2 -e '
+            local f = assert(loadfile("subhub.lua"))
+            local env = { string = string, table = table, tostring = tostring, tonumber = tonumber,
+                          ipairs = ipairs, pairs = pairs, type = type, vlc = {} }
+            debug.setupvalue(f, 1, env); f()
+            assert(env.descriptor().version, "no version")
+            print("scan OK", env.descriptor().version)'
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No secret files in the repository
+        run: |
+          if git ls-files | grep -Ei '(^|/)\.env$|\.pem$|\.key$|services\.json|credentials\.json'; then
+            echo "Secret file found in the repository"; exit 1
+          fi
+      - name: No key patterns in the code
+        run: |
+          if git grep -nE 'sk-ant-[A-Za-z0-9]{10}|ghp_[A-Za-z0-9]{20}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY'; then
+            echo "Possible secret found"; exit 1
+          fi
