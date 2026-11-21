@@ -19,7 +19,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.3.3"
+local VERSION = "0.4.0"
 
 local LANG_SETS = {
   { "Hebrew + English", { "he", "en" } },
@@ -287,54 +287,180 @@ end
 
 -- ------------------------------------------------------------- actions ---
 
-local function on_search()
-  local lang_id = w.langs:get_value()
-  local langs = (LANG_SETS[lang_id] or LANG_SETS[1])[2]
-  set_status("Searching all sources... VLC does not respond until the search ends.")
+-- ---------------------------------------------------------------- prefs ---
+-- Remembered choices, in data\prefs.txt (no secrets).
+
+local prefs = { langs = 1, target = 1, auto = false, hidehi = false }
+
+local function prefs_path()
+  return join(data_dir(), "prefs.txt")
+end
+
+local function load_prefs()
+  local f = io.open(prefs_path(), "rb")
+  if not f then return end
+  for line in f:lines() do
+    local k, v = line:match("^(%a+)=(%w+)")
+    if k == "langs" and LANG_SETS[tonumber(v) or 0] then prefs.langs = tonumber(v)
+    elseif k == "target" and TARGETS[tonumber(v) or 0] then prefs.target = tonumber(v)
+    elseif k == "auto" or k == "hidehi" then prefs[k] = (v == "1") end
+  end
+  f:close()
+end
+
+local function save_prefs()
+  if not (w.langs and w.target and w.auto and w.hidehi) then return end
+  prefs.langs = w.langs:get_value() or prefs.langs
+  prefs.target = w.target:get_value() or prefs.target
+  prefs.auto = w.auto:get_checked() and true or false
+  prefs.hidehi = w.hidehi:get_checked() and true or false
+  local f = io.open(prefs_path(), "wb")
+  if not f then return end
+  f:write(string.format("langs=%d\ntarget=%d\nauto=%d\nhidehi=%d\n", prefs.langs, prefs.target,
+                        prefs.auto and 1 or 0, prefs.hidehi and 1 or 0))
+  f:close()
+end
+
+-- Add the saved item first: a VLC dropdown selects its first item.
+local function fill_dropdown(dd, items, first)
+  if items[first] then dd:add_value(items[first][1], first) end
+  for i, v in ipairs(items) do
+    if i ~= first then dd:add_value(v[1], i) end
+  end
+end
+
+-- -------------------------------------------------------------- results ---
+
+local function selected_langs()
+  return (LANG_SETS[w.langs:get_value()] or LANG_SETS[1])[2]
+end
+
+local function fmt_count(n)
+  n = tonumber(n) or 0
+  if n >= 1000 then return string.format("%.1fk", n / 1000) end
+  return tostring(n)
+end
+
+-- "OpenSubtitles | EN | EXACT | HI | 1.2k dl | 2026-11-15 | release"
+local function render_results()
+  w.list:clear()
+  local hide = w.hidehi:get_checked()
+  local shown = 0
+  for n, r in ipairs(results) do
+    if not (hide and r.hi) then
+      local parts = { r.site, r.lang:upper() }
+      if r.exact then parts[#parts + 1] = "EXACT"
+      elseif r.score >= 50 then parts[#parts + 1] = "BEST"
+      elseif r.score <= -100 then parts[#parts + 1] = "OTHER EPISODE" end
+      if r.hi then parts[#parts + 1] = "HI" end
+      if r.downloads > 0 then parts[#parts + 1] = fmt_count(r.downloads) .. " dl" end
+      if r.date ~= "" then parts[#parts + 1] = r.date end
+      parts[#parts + 1] = r.release
+      w.list:add_value(table.concat(parts, "  |  "), n)
+      shown = shown + 1
+    end
+  end
+  return shown
+end
+
+-- Run a search. Returns the path of an existing subtitle for this video, or nil.
+local function do_search(prefix)
+  prefix = prefix or ""
+  set_status(prefix .. "Searching all sources... VLC does not respond until the search ends.")
   local req, err = write_request({
     action = "search", title = trim(w.title:get_text()), season = trim(w.season:get_text()),
-    episode = trim(w.episode:get_text()), imdb = trim(w.imdb:get_text()), languages = langs,
+    episode = trim(w.episode:get_text()), imdb = trim(w.imdb:get_text()), languages = selected_langs(),
     media_uri = current_uri() })
-  if not req then set_status(err) return end
+  if not req then set_status(err) return nil end
   local records, rerr = run_sync(req)
-  w.list:clear()
   results = {}
-  if not records then set_status(rerr) return end
-  local warnings, errmsg, counts = {}, nil, {}
+  if not records then w.list:clear() set_status(rerr) return nil end
+  local warnings, errmsg, counts, existing = {}, nil, {}, nil
   for _, f in ipairs(records) do
     if f[1] == "R" then
-      local n = #results + 1
-      results[n] = { token = f[2], source = f[3], lang = f[4], release = f[5] }
-      -- Source site first, then language, then release: "Wizdom  |  HE  |  The.Show.S01E01..."
-      local site = trim((f[3] or ""):gsub("%s*%b()", ""))
-      w.list:add_value(string.format("%s  |  %s  |  %s", site, (f[4] or ""):upper(), f[5] or ""), n)
+      results[#results + 1] = {
+        token = f[2], source = f[3], site = trim((f[3] or ""):gsub("%s*%b()", "")),
+        lang = f[4] or "", release = f[5] or "", downloads = tonumber(f[6]) or 0,
+        date = f[7] or "", hi = (f[8] == "1"), score = tonumber(f[9]) or 0, exact = (f[10] == "1") }
     elseif f[1] == "C" then
       counts[#counts + 1] = f[2] .. " " .. (f[3] or "0")
     elseif f[1] == "W" then
       warnings[#warnings + 1] = f[2] .. ": " .. (f[3] or "")
+    elseif f[1] == "E" then
+      existing = f[2]
     elseif f[1] == "ERR" then
       errmsg = f[2]
     end
   end
-  local text = (#results > 0) and string.format("%d results", #results) or (errmsg or "No results")
-  if #counts > 0 then text = text .. " (" .. table.concat(counts, ", ") .. ")" end
+  local shown = render_results()
+  local text
+  if #results > 0 then
+    text = string.format("%d results", #results)
+    if shown < #results then text = text .. string.format(" (%d HI hidden)", #results - shown) end
+  else
+    text = errmsg or "No results"
+  end
+  if #counts > 0 then text = text .. " - " .. table.concat(counts, ", ") end
   text = text .. "."
   if #warnings > 0 then text = text .. "  Notes: " .. table.concat(warnings, " | ") end
-  set_status(text)
+  set_status(prefix .. text)
+  return existing
+end
+
+local function on_search()
+  save_prefs()
+  do_search()
 end
 
 local last_download = nil   -- { path = ..., lang = ... } of the last downloaded subtitle
 
+local function download_and_load(r, prefix)
+  prefix = prefix or ""
+  set_status(prefix .. "Downloading from " .. r.site .. "...")
+  local path, err = download(r)
+  if not path then set_status(prefix .. "Download failed: " .. tostring(err)) return nil end
+  last_download = { path = path, lang = r.lang }
+  load_subtitle(path)
+  set_status(prefix .. "Loaded " .. r.site .. " [" .. r.lang:upper() .. "] " .. r.release ..
+             "  -> saved as " .. path)
+  return path
+end
+
 local function on_download()
   local r = selected_result()
   if not r then set_status("Select a result first.") return end
-  set_status("Downloading from " .. r.source .. "...")
-  local path, err = download(r)
-  if not path then set_status("Download failed: " .. tostring(err)) return end
-  last_download = { path = path, lang = r.lang }
-  load_subtitle(path)
-  set_status("Loaded and saved as " .. path .. " (replaces the old subtitle). " ..
-             "VLC loads it automatically next time.")
+  download_and_load(r)
+end
+
+-- Auto mode: search, then download the best match in the first language.
+local last_auto_uri = nil
+
+local function best_result()
+  local first = selected_langs()[1]
+  local hide = w.hidehi:get_checked()
+  for _, r in ipairs(results) do
+    if r.lang == first and not (hide and r.hi) and (r.exact or r.score >= 50) then return r end
+  end
+  return nil
+end
+
+local function run_auto()
+  if not (w.auto and w.auto:get_checked()) then return end
+  local uri = current_uri()
+  if uri == "" or uri == last_auto_uri then return end
+  last_auto_uri = uri
+  local existing = do_search("Auto: ")
+  if existing then
+    set_status("Auto: a subtitle already exists, nothing downloaded (" .. existing .. ").")
+    return
+  end
+  local r = best_result()
+  if not r then
+    set_status("Auto: no EXACT or BEST match in " .. selected_langs()[1]:upper() ..
+               ". Choose a result from the list.")
+    return
+  end
+  download_and_load(r, "Auto: ")
 end
 
 local function status_file()
@@ -357,11 +483,12 @@ end
 -- Translate the selected result. With no selection, translate the last
 -- downloaded subtitle (the one that is already loaded).
 local function on_translate()
+  save_prefs()
   local t = TARGETS[w.target:get_value()] or TARGETS[1]
   local r = selected_result()
   local path, lang
   if r then
-    set_status("Downloading from " .. r.source .. "...")
+    set_status("Downloading from " .. r.site .. "...")
     local err
     path, err = download(r)
     if not path then set_status("Download failed: " .. tostring(err)) return end
@@ -442,6 +569,7 @@ local function safe(fn)
 end
 
 local function show_dialog()
+  load_prefs()
   dlg = vlc.dialog("SubHub " .. VERSION .. " - subtitle search")
   dlg:add_label("Title:", 1, 1, 1, 1)
   w.title = dlg:add_text_input("", 2, 1, 3, 1)
@@ -451,19 +579,21 @@ local function show_dialog()
   w.episode = dlg:add_text_input("", 4, 2, 1, 1)
   dlg:add_label("Languages:", 1, 3, 1, 1)
   w.langs = dlg:add_dropdown(2, 3, 1, 1)
-  for i, v in ipairs(LANG_SETS) do w.langs:add_value(v[1], i) end
+  fill_dropdown(w.langs, LANG_SETS, prefs.langs)
   dlg:add_label("IMDb id (optional):", 3, 3, 1, 1)
   w.imdb = dlg:add_text_input("", 4, 3, 1, 1)
   dlg:add_button("Search", safe(on_search), 1, 4, 1, 1)
   dlg:add_button("Download + load", safe(on_download), 2, 4, 1, 1)
   dlg:add_button("Translate to >>", safe(on_translate), 3, 4, 1, 1)
   w.target = dlg:add_dropdown(4, 4, 1, 1)
-  for i, v in ipairs(TARGETS) do w.target:add_value(v[1], i) end
+  fill_dropdown(w.target, TARGETS, prefs.target)
   w.list = dlg:add_list(1, 5, 4, 10)
-  w.status = dlg:add_label("Ready. Check the title and click Search.", 1, 15, 4, 1)
-  dlg:add_button("Load translation", safe(on_check), 1, 16, 1, 1)
-  dlg:add_button("Settings...", safe(on_settings), 2, 16, 1, 1)
-  dlg:add_button("Close", on_close, 4, 16, 1, 1)
+  w.hidehi = dlg:add_check_box("Hide HI (hearing impaired) subtitles", prefs.hidehi, 1, 15, 2, 1)
+  w.auto = dlg:add_check_box("Auto: search + load the best match when a video opens", prefs.auto, 3, 15, 2, 1)
+  w.status = dlg:add_label("Ready. Check the title and click Search.", 1, 16, 4, 1)
+  dlg:add_button("Load translation", safe(on_check), 1, 17, 1, 1)
+  dlg:add_button("Settings...", safe(on_settings), 2, 17, 1, 1)
+  dlg:add_button("Close", on_close, 4, 17, 1, 1)
   dlg:show()
   prefill()
 end
@@ -502,12 +632,17 @@ function activate()
     vlc.msg.warn("subhub: missing functions: " .. table.concat(missing, ", "))
   else
     vlc.msg.dbg("subhub: all needed functions are available")
+    safe(run_auto)()
   end
 end
 
 function deactivate()
-  if dlg then dlg:delete() end
+  if dlg then
+    safe(save_prefs)()
+    dlg:delete()
+  end
   dlg, w, results = nil, {}, {}
+  last_auto_uri = nil
 end
 
 function close()
@@ -515,7 +650,10 @@ function close()
 end
 
 function input_changed()
-  if dlg then prefill() end
+  if dlg then
+    prefill()
+    safe(run_auto)()   -- only when the Auto box is checked and the video changed
+  end
 end
 
 function meta_changed()

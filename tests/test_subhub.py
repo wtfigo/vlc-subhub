@@ -200,10 +200,24 @@ class SourceTests(unittest.TestCase):
                                                                          languages=["en"])), [])
 
     def test_ktuvit_parse_list(self):
-        page = ('<table><tr><td><div style="float: right; font-weight: bold;">Movie.2010.720p'
-                '<br /></div></td><td><a data-subtitle-id="ABC-123">x</a></td></tr>'
-                '<tr><td>no id</td></tr></table>')
-        self.assertEqual(subhub.Ktuvit.parse_list(page), [("ABC-123", "Movie.2010.720p")])
+        # Structure copied from a real Ktuvit list (values changed).
+        page = """<tr>
+                <td class="ltr text-right">
+                    <div style="float: right; width: 95%;">
+                        The Show S02E02 1080p AMZN WEB-DL DDP5 1 H 264-RAWR<br />
+                        <small class='text-danger'>x</small>
+                    </div>
+                    <div style="width: 5%; float: left;"><img src="/images/errorIcon.gif" /></div>
+                </td>
+                <td>srt</td>
+                <td class="ltr">34.87 KB</td>
+                <td>16/11/2026</td>
+                <td>134</td>
+                <td><a class="fa fa-sliders" data-subtitle-id="40A72948203BAB99"></a></td>
+            </tr><tr><td>no id</td></tr>"""
+        self.assertEqual(subhub.Ktuvit.parse_list(page), [
+            {"id": "40A72948203BAB99", "release": "The Show S02E02 1080p AMZN WEB-DL DDP5 1 H 264-RAWR",
+             "date": "2026-11-16", "downloads": 134}])
 
     def test_subtitlecat(self):
         search_html = ('<a href="https://www.subtitlecat.com/subs/1604/Movie.2010.html">x</a>'
@@ -500,3 +514,53 @@ class HashAndVariantTests(unittest.TestCase):
                 return {"status": True, "subtitles": [{"url": "/subtitle/1-1.zip", "language": "EN"}]}
         res = subhub.SubDL(H({})).search(subhub.Query(title="X", imdb="tt0000001", languages=["en"]))
         self.assertEqual(len(res), 1)
+
+
+class MatchTests(unittest.TestCase):
+    VIDEO = "the.institute.2025.s02e02.1080p.web.h264-cakes[EZTVx.to].mkv"
+
+    def test_scores_rank_group_first(self):
+        same = subhub.match_score("The.Institute.2025.S02E02.1080p.WEB.H264-CAKES", self.VIDEO)
+        other = subhub.match_score("The.Institute.2025.S02E02.1080p.HEVC.x265-MeGusta[EZTVx.to]", self.VIDEO)
+        ktuvit = subhub.match_score("The Institute S02E02 The Sanctuary 1080p AMZN WEB-DL DDP5 1 H 264-RAWR", self.VIDEO)
+        wrong_ep = subhub.match_score("The.Institute.2025.S02E03.1080p.WEB.H264-CAKES", self.VIDEO)
+        self.assertEqual(same, 50 + 15 + 10 + 5)
+        self.assertGreater(same, ktuvit)
+        self.assertGreater(ktuvit, other)
+        self.assertEqual(wrong_ep, -100)
+
+    def test_hi_detection(self):
+        self.assertTrue(subhub.is_hi("The.Institute.2025.S02E02.1080p.WEB.H264-CAKES.Hi.srt"))
+        self.assertTrue(subhub.is_hi("Movie 2010 SDH"))
+        self.assertFalse(subhub.is_hi("This.Is.Hidden.2010"))
+
+    def test_search_sorts_by_score_and_emits_fields(self):
+        subhub_config.os.environ["OPENSUBTITLES_API_KEY"] = "k"
+        data = {"data": [
+            {"attributes": {"language": "en", "release": "Show.S02E02.1080p.HEVC.x265-MeGusta",
+                            "download_count": 900, "upload_date": "2026-11-15T10:00:00Z",
+                            "files": [{"file_id": 1}]}},
+            {"attributes": {"language": "en", "release": "Show.S02E02.1080p.WEB.H264-CAKES",
+                            "download_count": 10, "hearing_impaired": True, "files": [{"file_id": 2}]}}]}
+        http = FakeHttp({"https://api.opensubtitles.com/api/v1/subtitles?": data})
+        svc = subhub_config.new_service("opensubtitles")
+        sources = subhub.build_sources(http, cfg_with(svc))
+        q = subhub.Query(title="Show", season=2, episode=2, languages=["en"])
+        res, _ = subhub.search_all(q, sources, "show.s02e02.1080p.web.h264-cakes.mkv")
+        self.assertEqual([r.ref["file_id"] for r in res], [2, 1])
+        self.assertTrue(res[0].hi)
+        self.assertEqual(res[1].date, "2026-11-15")
+
+    def test_existing_subtitle_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"")
+            (Path(d) / "Movie.srt").write_text("x")
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                subhub.action_search({"title": "Movie", "media_uri": video.as_uri(), "sources": ["none"]},
+                                     FakeHttp({}))
+            finally:
+                sys.stdout = old
+            self.assertIn("E\t", buf.getvalue())

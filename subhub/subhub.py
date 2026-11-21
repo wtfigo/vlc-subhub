@@ -47,7 +47,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -210,6 +210,9 @@ class Result:
     ref: dict
     downloads: int = 0
     exact: bool = False   # the subtitle was made for this exact video file
+    date: str = ""        # upload date YYYY-MM-DD when the source gives it
+    hi: bool = False      # for the hearing impaired (SDH)
+    score: int = 0        # match with the video file name (see match_score)
 
     def token(self) -> str:
         payload = {"s": self.source, "l": self.lang, "n": self.release[:200], "r": self.ref}
@@ -247,6 +250,54 @@ def parse_release_name(name: str) -> Query:
         cut = min(cut, y.start())
     q.title = re.sub(r"\s+", " ", clean[:cut]).strip(" -([")
     return q
+
+
+_GROUPS = {
+    "source": {"web": "web", "webdl": "web", "webrip": "webrip", "bluray": "bluray", "bdrip": "bluray",
+               "brrip": "bluray", "bdremux": "bluray", "hdtv": "hdtv", "dvdrip": "dvd", "dvd": "dvd"},
+    "codec": {"x264": "264", "h264": "264", "avc": "264", "x265": "265", "h265": "265", "hevc": "265"},
+    "service": {"amzn": "amzn", "nf": "nf", "dsnp": "dsnp", "hmax": "hmax", "max": "hmax",
+                "atvp": "atvp", "hulu": "hulu", "pcok": "pcok", "pmtp": "pmtp", "ip": "ip"},
+}
+
+
+def release_info(name: str) -> dict:
+    """Parse the parts of a release name that tell which video it matches."""
+    base = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", name)              # drop [EZTVx.to] etc.
+    base = re.sub(r"\.(mkv|mp4|avi|srt|ass|sub|zip)$", "", base.strip(), flags=re.I)
+    low = base.lower().replace("web-dl", "webdl").replace("web dl", "webdl")
+    tokens = [t for t in re.split(r"[^a-z0-9]+", low) if t]
+    info = {"tokens": set(tokens)}
+    m = re.search(r"-([a-z0-9]+)\s*$", low)
+    info["group"] = m.group(1) if m else ""
+    res = re.search(r"\b(480p|576p|720p|1080p|2160p|4k)\b", low)
+    info["res"] = res.group(1).replace("4k", "2160p") if res else ""
+    ep = re.search(r"\bs(\d{1,2})e(\d{1,3})\b", low)
+    info["ep"] = (int(ep.group(1)), int(ep.group(2))) if ep else None
+    for key, table in _GROUPS.items():
+        info[key] = next((table[t] for t in tokens if t in table), "")
+    return info
+
+
+def match_score(release: str, video_name: str) -> int:
+    """How well a subtitle release name matches the video file name (higher = better)."""
+    if not release or not video_name:
+        return 0
+    a, b = release_info(release), release_info(video_name)
+    if a["ep"] and b["ep"] and a["ep"] != b["ep"]:
+        return -100          # another episode
+    score = 0
+    if a["group"] and a["group"] == b["group"]:
+        score += 50
+    for key, points in (("source", 15), ("service", 10), ("res", 10), ("codec", 5)):
+        if a[key] and a[key] == b[key]:
+            score += points
+    return score
+
+
+def is_hi(release: str) -> bool:
+    tokens = set(re.split(r"[^a-z0-9]+", release.lower()))
+    return bool(tokens & {"hi", "sdh", "cc"})
 
 
 def movie_hash(path: Path) -> str:
@@ -395,7 +446,9 @@ class OpenSubtitles(Source):
             exact = bool(a.get("moviehash_match")) or (by_hash and a.get("moviehash_match") is None)
             release = str(a.get("release") or files[0].get("file_name") or "OpenSubtitles")
             results.append(Result(self.name, lang, release, {"file_id": files[0]["file_id"]},
-                                  int(a.get("download_count") or 0), exact))
+                                  int(a.get("download_count") or 0), exact,
+                                  date=str(a.get("upload_date") or "")[:10],
+                                  hi=bool(a.get("hearing_impaired"))))
         return results
 
     def _login(self) -> tuple[str, str]:
@@ -483,7 +536,7 @@ class SubDL(Source):
             if not LANG_RE.match(lang):
                 continue
             release = s.get("release_name") or s.get("name") or "SubDL"
-            results.append(Result(self.name, lang, str(release), {"url": url}))
+            results.append(Result(self.name, lang, str(release), {"url": url}, hi=bool(s.get("hi"))))
         return results
 
     def download(self, ref: dict) -> bytes:
@@ -578,17 +631,32 @@ class Ktuvit(Source):
         return str(films[0].get("ID") or "") if films else ""
 
     @staticmethod
-    def parse_list(page: str) -> list[tuple[str, str]]:
-        """Return (subtitle_id, release) pairs from a Ktuvit HTML list."""
+    def parse_list(page: str) -> list[dict]:
+        """Parse a Ktuvit subtitle table.
+
+        Each <tr> has: release name (first div, before <br />), format, size,
+        upload date (dd/mm/yyyy), downloads, and links with data-subtitle-id.
+        """
         out = []
         for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, flags=re.S | re.I):
             sid = re.search(r'data-subtitle-id="([A-Za-z0-9-]+)"', row)
             if not sid:
                 continue
-            rel = re.search(r'<div[^>]*font-weight:\s*bold[^>]*>(.*?)<br', row, flags=re.S | re.I)
+            rel = re.search(r'<div[^>]*float:\s*right[^>]*>(.*?)<br', row, flags=re.S | re.I) or \
+                re.search(r'<div[^>]*font-weight:\s*bold[^>]*>(.*?)<br', row, flags=re.S | re.I)
             release = html.unescape(re.sub(r"<[^>]+>", "", rel.group(1))).strip() if rel else ""
-            release = release or "(no release name)"
-            out.append((sid.group(1), release))
+            release = re.sub(r"\s+", " ", release) or "(no release name)"
+            cells = [re.sub(r"<[^>]+>|\s+", " ", c).strip()
+                     for c in re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S | re.I)]
+            date, downloads = "", 0
+            for i, c in enumerate(cells):
+                d = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", c)
+                if d:
+                    date = f"{d.group(3)}-{d.group(2)}-{d.group(1)}"
+                    if i + 1 < len(cells) and cells[i + 1].isdigit():
+                        downloads = int(cells[i + 1])
+                    break
+            out.append({"id": sid.group(1), "release": release, "date": date, "downloads": downloads})
         return out
 
     def search(self, q: Query) -> list[Result]:
@@ -604,8 +672,9 @@ class Ktuvit(Source):
             page = self.http.get_text(f"{self.base}Services/GetModuleAjax.ashx?{qs}")
         else:
             page = self.http.get_text(f"{self.base}MovieInfo.aspx?ID={urllib.parse.quote(film_id)}")
-        return [Result(self.name, "he", rel, {"film": film_id, "sub": sid})
-                for sid, rel in self.parse_list(page)]
+        return [Result(self.name, "he", r["release"], {"film": film_id, "sub": r["id"]},
+                       r["downloads"], date=r["date"])
+                for r in self.parse_list(page)]
 
     def download(self, ref: dict) -> bytes:
         film, sub = str(ref.get("film") or ""), str(ref.get("sub") or "")
@@ -845,7 +914,8 @@ def resolve_imdb(q: Query, sources: dict[str, Source]) -> tuple[str, list[str]]:
     return "", warnings
 
 
-def search_all(q: Query, sources: dict[str, Source]) -> tuple[list[Result], list[tuple[str, str]]]:
+def search_all(q: Query, sources: dict[str, Source],
+               video_name: str = "") -> tuple[list[Result], list[tuple[str, str]]]:
     warnings: list[tuple[str, str]] = []
     active = {}
     for name, src in sources.items():
@@ -882,7 +952,11 @@ def search_all(q: Query, sources: dict[str, Source]) -> tuple[list[Result], list
 
     order = {lang: i for i, lang in enumerate(q.languages)}
     priority = {name: i for i, name in enumerate(sources)}  # order in Settings
-    results.sort(key=lambda r: (not r.exact, order.get(r.lang, 99), priority.get(r.source, 99), -r.downloads))
+    for r in results:
+        r.hi = r.hi or is_hi(r.release)
+        r.score = match_score(r.release, video_name or q.title)
+    results.sort(key=lambda r: (not r.exact, order.get(r.lang, 99), -r.score,
+                                priority.get(r.source, 99), -r.downloads))
     seen, unique = set(), []
     for r in results:
         key = (r.source, json.dumps(r.ref, sort_keys=True))
@@ -1192,7 +1266,9 @@ def action_search(req: dict, http: Http) -> None:
     q = build_query(req)
     ids = req.get("sources") if isinstance(req.get("sources"), list) else None
     sources = build_sources(http, ids=ids)
-    results, warnings = search_all(q, sources)
+    video = uri_to_path(str(req.get("media_uri") or ""))
+    video_name = video.name if video is not None else ""
+    results, warnings = search_all(q, sources, video_name)
     year = f"({q.year})" if q.year else ""
     emit("INFO", " ".join(x for x in (q.title, year, episode_tag(q), q.imdb) if x))
     counts: dict[str, int] = {}
@@ -1205,8 +1281,14 @@ def action_search(req: dict, http: Http) -> None:
         emit("W", name, msg)
     for r in results:
         label = sources[r.source].label if r.source in sources else r.source
-        release = ("* exact match * " if r.exact else "") + r.release
-        emit("R", r.token(), label, r.lang, release, r.downloads)
+        emit("R", r.token(), label, r.lang, r.release, r.downloads, r.date,
+             int(r.hi), r.score, int(r.exact))
+    if video is not None and video.parent.is_dir():
+        for ext in SUB_EXTS:
+            existing = video.with_suffix(ext)
+            if existing.is_file():
+                emit("E", existing)   # a subtitle with the video name already exists
+                break
     if not results:
         emit("ERR", "No subtitles found")
 
