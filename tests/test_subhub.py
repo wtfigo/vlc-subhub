@@ -942,6 +942,37 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual([(r.lang, r.ref["path"]) for r in res], [("en", f"/subs/1761/{name}-en.srt")])
         self.assertIn(f"https://www.subtitlecat.com/subs/1761/{name}.html", http.calls)
 
+    def test_subtitlecat_spaces_and_NNxNN_episodes(self):
+        # Real markup (2026-11-21): raw spaces in the .srt link, episodes as "01x05".
+        search_html = "".join(f'<a href="subs/1645/Show - 01x0{n} - Name.YesTV.html">x</a>' for n in (4, 5, 6))
+        page = '<a href="/subs/1645/Show   Monsters - 01x05 - Mermaid.YesTV-en.srt">en</a>'
+
+        class H(FakeHttp):
+            def get_text(self, url, **kw):
+                self.calls.append(url)
+                return search_html if "index.php" in url else page
+        http = H({})
+        res = subhub.SubtitleCat(http).search(subhub.Query(title="Show", season=1, episode=5, languages=["en"]))
+        self.assertEqual([r.ref["path"] for r in res], ["/subs/1645/Show   Monsters - 01x05 - Mermaid.YesTV-en.srt"])
+        self.assertFalse(any("01x04" in c or "01x06" in c for c in http.calls))
+        self.assertFalse(subhub.SubtitleCat._same_episode("/subs/1/Show - 11x05.html", subhub.Query(title="S", season=1, episode=5)))
+
+    def test_http_encodes_spaces_in_url(self):
+        seen = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                seen.append(req.full_url)
+                return Resp(b"ok")
+        h = subhub.Http()
+        h.opener = Opener()
+        self.assertEqual(h.request("https://www.subtitlecat.com/subs/1645/A b%20c - 01x05.srt"), b"ok")
+        self.assertEqual(seen, ["https://www.subtitlecat.com/subs/1645/A%20b%20c%20-%2001x05.srt"])
+
     def test_subtitlecat_reports_blocked_pages(self):
         class H(FakeHttp):
             def get_text(self, url, **kw):

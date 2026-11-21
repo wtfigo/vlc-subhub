@@ -29,6 +29,7 @@ import base64
 import concurrent.futures
 import hashlib
 import html
+import http.client
 import http.cookiejar
 import io
 import json
@@ -52,7 +53,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -190,8 +191,11 @@ class Http:
         elif form is not None:
             data = urllib.parse.urlencode(form).encode("utf-8")
             hdrs["Content-Type"] = "application/x-www-form-urlencoded"
-        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        # Some sites write raw spaces or non-ASCII letters in their links.
+        # Encode them; keep "%xx" and the URL separators as they are.
+        url = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%~")
         try:
+            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             with self.opener.open(req, timeout=timeout) as resp:
                 body = resp.read(limit + 1)
         except urllib.error.HTTPError as e:
@@ -206,6 +210,9 @@ class Http:
             raise SubHubError(network_message(e.reason)) from None
         except TimeoutError:
             raise SubHubError("The server did not answer in time") from None
+        except (ValueError, http.client.HTTPException):
+            # InvalidURL is a ValueError. SECURITY: no URL in the message.
+            raise SubHubError("The site sent an address or answer that is not valid") from None
         if len(body) > limit:
             raise SubHubError("The response is too large")
         return body
@@ -997,7 +1004,9 @@ class SubtitleCat(Source):
     def _same_episode(path: str, q: Query) -> bool:
         name = urllib.parse.unquote(path).lower()
         s_, e_ = q.season, q.episode
-        return bool(re.search(rf"s0?{s_}[ ._-]?e0?{e_}(?!\d)", name) or re.search(rf"\b{s_}x0?{e_}(?!\d)", name))
+        # "S01E05", "s1e5", "1x05", "01x05" (the site writes all of these).
+        return bool(re.search(rf"s0?{s_}[ ._-]?e0?{e_}(?!\d)", name)
+                    or re.search(rf"(?<![a-z\d])0?{s_}x0?{e_}(?!\d)", name))
 
     def search(self, q: Query) -> list[Result]:
         if not q.title:
