@@ -52,7 +52,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -975,8 +975,10 @@ class SubtitleCat(Source):
     type_ = "subtitlecat"
     max_pages = 6
 
-    PAGE_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"'#?<>]+\.html)["']""", re.I)
-    SRT_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"'#?<>/]+?\.srt)["']""", re.I)
+    # The search page writes relative links ("subs/1761/x.html"), the subtitle page
+    # writes absolute paths ("/subs/1761/x-en.srt"). Accept both; "/" is added later.
+    PAGE_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?/?(subs/\d+/[^"'#?<>/]+\.html)["']""", re.I)
+    SRT_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?/?(subs/\d+/[^"'#?<>/]+?\.srt)["']""", re.I)
     # The language is the last "-xx" or "-xx-RR" before .srt. Case matters: the site
     # writes languages in lower case and regions in upper case ("-zh-CN", "-es-419"),
     # so a release group such as "-HW" or "-ntb" is not taken for a language.
@@ -989,7 +991,7 @@ class SubtitleCat(Source):
 
     def _find_pages(self, term: str) -> list[str]:
         page = self.http.get_text(f"{self.base}/index.php?{urllib.parse.urlencode({'search': term})}")
-        return list(dict.fromkeys(self.PAGE_RE.findall(page)))
+        return list(dict.fromkeys("/" + p for p in self.PAGE_RE.findall(page)))
 
     @staticmethod
     def _same_episode(path: str, q: Query) -> bool:
@@ -1027,7 +1029,7 @@ class SubtitleCat(Source):
         except SubHubError:
             return None
         out = []
-        for path in dict.fromkeys(self.SRT_RE.findall(text)):
+        for path in dict.fromkeys("/" + p for p in self.SRT_RE.findall(text)):
             m = self.LANG_SUFFIX.search(path)
             if m:
                 code = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")

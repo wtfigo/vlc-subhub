@@ -894,6 +894,28 @@ class CoverageTests(unittest.TestCase):
                          [("en", "/subs/1761/Le.Charles.2026.S01E02.FRENCH.AD.1080p-HW-en.srt")])
         self.assertFalse(any("S01E03" in c for c in http.calls))
 
+    def test_subtitlecat_relative_links_live_format(self):
+        # Real markup (checked on the site 2026-11-21): the search page uses relative
+        # links without "/", the subtitle page uses "/subs/..." paths.
+        name = "Le.Charles.2026.S01E02.FRENCH.AD.1080p.AMZN.WEB-DL.DDP.5.1.H264-HeavyWeight"
+        search_html = f'\t\t<td><a href="subs/1761/{name}.html">x</a>'
+        page = (f'<a href="/subs/1761/{name}-en.srt" class="green-link">en</a>'
+                f'<a href="/subs/1761/{name}-es-419.srt" class="green-link">es</a>')
+
+        class H(FakeHttp):
+            def get_text(self, url, **kw):
+                self.calls.append(url)
+                if "index.php" in url:
+                    return search_html
+                if url.endswith(f"/subs/1761/{name}.html"):
+                    return page
+                raise subhub.SubHubError("HTTP error 404")
+        http = H({})
+        res = subhub.SubtitleCat(http).search(
+            subhub.Query(title="Le Charles", season=1, episode=2, languages=["he", "en"]))
+        self.assertEqual([(r.lang, r.ref["path"]) for r in res], [("en", f"/subs/1761/{name}-en.srt")])
+        self.assertIn(f"https://www.subtitlecat.com/subs/1761/{name}.html", http.calls)
+
     def test_subtitlecat_reports_blocked_pages(self):
         class H(FakeHttp):
             def get_text(self, url, **kw):
