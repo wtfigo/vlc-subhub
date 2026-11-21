@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.7.4"
+local VERSION = "0.7.5"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -293,15 +293,23 @@ local function ensure_dirs()
   end
 end
 
--- Wait ms milliseconds. vlc.misc.mwait can return at once (seen in VLC 3.0.24
--- during a button callback). Then the loops that wait for the helper ended too
--- early ("The helper did not answer in time"). So check the real time, and if
--- mwait did not wait, wait in a short loop until the time is over.
+-- Wait ms milliseconds. In VLC 3.0.24 on Windows vlc.misc.mdate/mwait are
+-- not available to this extension (seen 2026-11-21: answers of the helper
+-- stayed in data\queue, the wait ended at once). So fall back to os.clock
+-- (on Windows it counts real time) and wait in a short loop. The VLC window
+-- waits anyway while a button callback runs.
+local function now_ms()
+  if vlc.misc and vlc.misc.mdate then return vlc.misc.mdate() / 1000 end
+  if os.clock then return os.clock() * 1000 end
+  return os.time() * 1000
+end
+
 local function sleep_ms(ms)
-  if not (vlc.misc and vlc.misc.mdate) then return false end
-  local target = vlc.misc.mdate() + ms * 1000
-  if vlc.misc.mwait then vlc.misc.mwait(target) end
-  while vlc.misc.mdate() < target do end
+  local target = now_ms() + ms
+  if vlc.misc and vlc.misc.mwait and vlc.misc.mdate then
+    vlc.misc.mwait(vlc.misc.mdate() + ms * 1000)
+  end
+  while now_ms() < target do end
   return true
 end
 

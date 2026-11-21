@@ -54,7 +54,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
