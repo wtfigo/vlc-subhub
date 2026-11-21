@@ -88,6 +88,14 @@ TYPES: dict[str, dict] = {
         "env": {},
         "help": "No account needed. Movies only, needs an IMDb id (found through OpenSubtitles or SubDL).",
     },
+    "moviesubtitles": {
+        "label": "MovieSubtitles.org (movies)",
+        "url": "https://www.moviesubtitles.org",
+        "fields": [],
+        "required": [],
+        "env": {},
+        "help": "No account needed. Movies only, 13 languages (no Hebrew: translate them).",
+    },
     "generic": {
         "label": "Generic site (URL template)",
         "url": "",
@@ -256,7 +264,7 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
     dotenv = read_dotenv() if dotenv is None else dotenv
     services, imported = [], False
     for type_ in ("opensubtitles", "subdl", "wizdom", "ktuvit", "subtitlecat", "podnapisi", "yify",
-                  "anthropic"):
+                  "moviesubtitles", "anthropic"):
         svc = new_service(type_)
         svc["id"] = type_  # stable ids for the built-in services
         svc["enabled"] = type_ not in OFF_BY_DEFAULT
@@ -273,7 +281,7 @@ def default_config(dotenv: dict[str, str] | None = None) -> tuple[dict, bool]:
     return {"version": CONFIG_VERSION, "services": services}, imported
 
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 4
 OFF_BY_DEFAULT = {"podnapisi"}   # podnapisi.net is down since April 2026
 
 
@@ -297,6 +305,14 @@ def migrate(cfg: dict) -> bool:
         for svc in cfg["services"]:
             if svc.get("id") == "podnapisi":
                 svc["enabled"] = False      # site down; the user can turn it on again
+        changed = True
+    if version < 4:
+        if "moviesubtitles" not in {s.get("id") for s in cfg["services"]}:
+            pos = next((i for i, s in enumerate(cfg["services"]) if s.get("type") == "anthropic"),
+                       len(cfg["services"]))
+            svc = new_service("moviesubtitles")
+            svc["id"] = "moviesubtitles"
+            cfg["services"].insert(pos, svc)
         changed = True
     if changed:
         cfg["version"] = CONFIG_VERSION
@@ -444,3 +460,59 @@ def save(cfg: dict, path: Path | None = None) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Export / import (never with secrets)
+# --------------------------------------------------------------------------
+
+def export_config(cfg: dict) -> dict:
+    """A copy for another computer: services and options, no passwords or keys."""
+    out = {"subhub_export": 1, "version": cfg.get("version", CONFIG_VERSION), "services": []}
+    if cfg.get("update_url"):
+        out["update_url"] = cfg["update_url"]
+    for svc in cfg.get("services", []):
+        clean = copy.deepcopy(svc)
+        clean["secrets"] = {}
+        out["services"].append(clean)
+    return out
+
+
+def import_config(cfg: dict, data: dict) -> tuple[int, int, list[str]]:
+    """Merge an export into cfg. Existing services keep their secrets.
+
+    Returns (updated, added, problems). Invalid services are left out.
+    """
+    if not isinstance(data, dict) or data.get("subhub_export") != 1 or \
+            not isinstance(data.get("services"), list):
+        raise ConfigError("This is not a SubHub settings file")
+    by_id = {s.get("id"): s for s in cfg.get("services", [])}
+    updated = added = 0
+    problems = []
+    for item in data["services"][:100]:
+        if not isinstance(item, dict) or item.get("type") not in TYPES:
+            problems.append("unknown service type")
+            continue
+        sid = str(item.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
+            problems.append("invalid service id")
+            continue
+        clean = {k: copy.deepcopy(v) for k, v in item.items()
+                 if k in ("id", "type", "name", "enabled", "url", "username", "generic", "model")}
+        if sid in by_id:
+            clean["secrets"] = by_id[sid].get("secrets", {})
+            by_id[sid].clear()
+            by_id[sid].update(clean)
+            updated += 1
+        else:
+            clean["secrets"] = {}
+            cfg["services"].append(clean)
+            by_id[sid] = clean
+            added += 1
+        url = str(clean.get("url") or "")
+        if url and not url.lower().startswith("https://"):
+            clean["enabled"] = False
+            problems.append(f"{clean.get('name')}: URL is not https, turned off")
+    if str(data.get("update_url") or "").lower().startswith("https://"):
+        cfg["update_url"] = data["update_url"]
+    return updated, added, problems

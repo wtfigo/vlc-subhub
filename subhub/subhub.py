@@ -45,13 +45,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -66,6 +67,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 LANG_RE = re.compile(r"^[a-z]{2}(-[a-z0-9]{2,4})?$")
 IMDB_RE = re.compile(r"^tt\d{5,10}$")
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
+VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".webm", ".flv", ".mpg"}
+MAX_BATCH = 40
 
 LANG_NAMES = {
     "he": "Hebrew", "en": "English", "ar": "Arabic", "ru": "Russian",
@@ -174,7 +177,8 @@ class Http:
 
     def request(self, url: str, method: str = "GET", headers: dict | None = None,
                 json_body=None, timeout: int = TIMEOUT,
-                limit: int = MAX_DOWNLOAD) -> bytes:
+                limit: int = MAX_DOWNLOAD, form: dict | None = None,
+                error_body_ok: bool = False) -> bytes:
         if not url.lower().startswith("https://"):
             raise SubHubError("Only HTTPS addresses are allowed")
         hdrs = {"User-Agent": USER_AGENT, "Accept": "*/*"}
@@ -183,11 +187,19 @@ class Http:
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             hdrs["Content-Type"] = "application/json"
+        elif form is not None:
+            data = urllib.parse.urlencode(form).encode("utf-8")
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
                 body = resp.read(limit + 1)
         except urllib.error.HTTPError as e:
+            if error_body_ok and e.code >= 500:
+                # Some sites send a full result page with an error status.
+                body = e.read(limit + 1)
+                if body and len(body) <= limit:
+                    return body
             # SECURITY: do not include the URL. It can contain an API key.
             raise SubHubError(f"HTTP error {e.code}") from None
         except urllib.error.URLError as e:
@@ -222,6 +234,7 @@ class Query:
     imdb: str = ""
     languages: list[str] = field(default_factory=lambda: ["he", "en"])
     moviehash: str = ""   # OpenSubtitles hash of the local video file
+    any_lang: bool = False  # second pass: any language (the result can be translated)
 
     @property
     def is_episode(self) -> bool:
@@ -326,6 +339,239 @@ def is_hi(release: str) -> bool:
     return bool(tokens & {"hi", "sdh", "cc"})
 
 
+# ------------------------------------------------------------------ video
+
+ISO639_2 = {"eng": "en", "heb": "he", "fre": "fr", "fra": "fr", "spa": "es", "ger": "de", "deu": "de",
+            "ita": "it", "por": "pt", "rus": "ru", "ara": "ar", "dut": "nl", "nld": "nl", "pol": "pl",
+            "tur": "tr", "ukr": "uk", "rum": "ro", "ron": "ro", "hun": "hu", "gre": "el", "ell": "el",
+            "per": "fa", "fas": "fa", "chi": "zh", "zho": "zh", "jpn": "ja", "kor": "ko", "swe": "sv",
+            "nor": "no", "dan": "da", "fin": "fi", "cze": "cs", "ces": "cs", "yid": "yi", "amh": "am"}
+TEXT_CODECS = {"S_TEXT/UTF8": "srt", "S_TEXT/ASCII": "srt", "S_TEXT/ASS": "ass", "S_TEXT/SSA": "ass",
+               "S_TEXT/WEBVTT": "vtt", "subrip": "srt", "ass": "ass", "ssa": "ass", "webvtt": "vtt",
+               "mov_text": "srt", "text": "srt"}
+
+
+@dataclass
+class SubTrack:
+    index: int        # n-th subtitle track (0 = first), as ffmpeg's 0:s:n and VLC's Subtitle menu
+    lang: str         # 2-letter code, or "" when unknown
+    codec: str
+    name: str = ""
+    default: bool = False
+    forced: bool = False
+
+    @property
+    def is_text(self) -> bool:
+        return self.codec in TEXT_CODECS
+
+
+@dataclass
+class VideoInfo:
+    duration: float | None = None   # seconds
+    fps: float | None = None
+    subs: list = field(default_factory=list)
+
+
+def _vint(buf: bytes, pos: int, keep_marker: bool) -> tuple[int, int]:
+    """Read an EBML variable-size integer. Return (value, new position)."""
+    first = buf[pos]
+    length = 1
+    mask = 0x80
+    while length <= 8 and not first & mask:
+        mask >>= 1
+        length += 1
+    if length > 8:
+        raise ValueError("bad EBML number")
+    value = first if keep_marker else first & (mask - 1)
+    for b in buf[pos + 1: pos + length]:
+        value = (value << 8) | b
+    if pos + length > len(buf):
+        raise ValueError("short EBML number")
+    return value, pos + length
+
+
+def _children(buf: bytes, start: int, end: int):
+    pos = start
+    while pos < end - 1:
+        eid, pos = _vint(buf, pos, True)
+        size, pos = _vint(buf, pos, False)
+        unknown = size in (0xFF, 0x7FFF, 0x3FFFFF, 0x1FFFFFFF) or size >= (1 << 56) - 1
+        stop = end if unknown else min(pos + size, end)
+        yield eid, pos, stop
+        if unknown:
+            return
+        pos = stop
+
+
+def mkv_info(path: Path, limit: int = 8 * 1024 * 1024) -> VideoInfo | None:
+    """Read duration, frame rate and subtitle tracks from a Matroska/WebM file.
+
+    Only the first MB of the file are read: Info and Tracks come before the
+    first Cluster in normal files. Returns None if the file is not Matroska.
+    """
+    try:
+        with open(path, "rb") as f:
+            buf = f.read(limit)
+    except OSError:
+        return None
+    if buf[:4] != b"\x1a\x45\xdf\xa3":
+        return None
+    info = VideoInfo()
+    try:
+        for eid, a, b in _children(buf, 0, len(buf)):
+            if eid != 0x18538067:            # Segment
+                continue
+            scale, dur = 1_000_000, None
+            sub_n = 0
+            for cid, ca, cb in _children(buf, a, b):
+                if cid == 0x1549A966:        # Info
+                    for iid, ia, ib in _children(buf, ca, cb):
+                        if iid == 0x2AD7B1:  # TimecodeScale
+                            scale = int.from_bytes(buf[ia:ib], "big") or scale
+                        elif iid == 0x4489 and ib - ia in (4, 8):   # Duration
+                            dur = struct.unpack(">f" if ib - ia == 4 else ">d", buf[ia:ib])[0]
+                elif cid == 0x1654AE6B:      # Tracks
+                    for tid, ta, tb in _children(buf, ca, cb):
+                        if tid != 0xAE:      # TrackEntry
+                            continue
+                        t = {"lang": "eng", "codec": "", "name": "", "type": 0, "default": True,
+                             "forced": False, "dd": 0}
+                        for fid, fa, fb in _children(buf, ta, tb):
+                            raw = buf[fa:fb]
+                            if fid == 0x83:
+                                t["type"] = int.from_bytes(raw, "big")
+                            elif fid == 0x86:
+                                t["codec"] = raw.decode("ascii", "replace").strip("\x00")
+                            elif fid == 0x22B59C:
+                                t["lang"] = raw.decode("ascii", "replace").strip("\x00")
+                            elif fid == 0x536E:
+                                t["name"] = raw.decode("utf-8", "replace").strip("\x00")[:60]
+                            elif fid == 0x88:
+                                t["default"] = bool(int.from_bytes(raw, "big"))
+                            elif fid == 0x55AA:
+                                t["forced"] = bool(int.from_bytes(raw, "big"))
+                            elif fid == 0x23E383:
+                                t["dd"] = int.from_bytes(raw, "big")
+                        if t["type"] == 1 and t["dd"] and not info.fps:
+                            info.fps = round(1e9 / t["dd"], 3)
+                        elif t["type"] == 0x11:
+                            info.subs.append(SubTrack(sub_n, ISO639_2.get(t["lang"], t["lang"][:2]
+                                                      if len(t["lang"]) == 2 else ""), t["codec"],
+                                                      t["name"], t["default"], t["forced"]))
+                            sub_n += 1
+                elif cid == 0x1F43B675:      # Cluster: the headers are done
+                    break
+            if dur:
+                info.duration = dur * scale / 1e9
+            break
+    except (ValueError, IndexError, struct.error):
+        pass   # damaged or unusual file: return what was read
+    return info
+
+
+def find_ffprobe() -> str:
+    ff = find_ffmpeg()
+    if ff:
+        probe = Path(ff).with_name("ffprobe" + Path(ff).suffix)
+        if probe.is_file():
+            return str(probe)
+    return shutil.which("ffprobe") or ""
+
+
+def _no_window() -> int:
+    return 0x08000000 if sys.platform == "win32" else 0   # CREATE_NO_WINDOW
+
+
+def ffprobe_info(path: Path) -> VideoInfo | None:
+    probe = find_ffprobe()
+    if not probe:
+        return None
+    # SECURITY: argument list, no shell.
+    cmd = [probe, "-v", "error", "-print_format", "json", "-show_streams", "-show_format", str(path)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=30, creationflags=_no_window())
+        data = json.loads(out.stdout.decode("utf-8", "replace") or "{}")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    info = VideoInfo()
+    try:
+        info.duration = float((data.get("format") or {}).get("duration") or 0) or None
+    except ValueError:
+        pass
+    n = 0
+    for st in data.get("streams") or []:
+        if st.get("codec_type") == "video" and not info.fps:
+            m = re.fullmatch(r"(\d+)/(\d+)", str(st.get("r_frame_rate") or ""))
+            if m and int(m.group(2)):
+                info.fps = round(int(m.group(1)) / int(m.group(2)), 3)
+        elif st.get("codec_type") == "subtitle":
+            tags = st.get("tags") or {}
+            lang = str(tags.get("language") or "")
+            disp = st.get("disposition") or {}
+            info.subs.append(SubTrack(n, ISO639_2.get(lang, lang if len(lang) == 2 else ""),
+                                      str(st.get("codec_name") or ""), str(tags.get("title") or "")[:60],
+                                      bool(disp.get("default")), bool(disp.get("forced"))))
+            n += 1
+    return info
+
+
+def video_info(path: Path | None) -> VideoInfo | None:
+    """Matroska is read directly; other containers need ffprobe."""
+    if path is None or not path.is_file():
+        return None
+    return mkv_info(path) or ffprobe_info(path)
+
+
+def extract_track(video: Path, track: int, work_dir: Path) -> bytes:
+    """Copy an embedded text subtitle out of the video as SRT (needs ffmpeg)."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise SubHubError("Taking a subtitle out of the video needs ffmpeg. Run the installer "
+                          "and answer yes to the sync tools (or: scoop install ffmpeg).")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out = work_dir / "embedded_out.srt"
+    cmd = [ffmpeg, "-v", "error", "-y", "-i", str(video), "-map", f"0:s:{int(track)}", "-c:s", "srt", str(out)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=300, creationflags=_no_window())
+    except subprocess.TimeoutExpired:
+        raise SubHubError("Taking the subtitle out of the video took too long") from None
+    if proc.returncode != 0 or not out.is_file():
+        log_error(work_dir, RuntimeError(proc.stderr.decode("utf-8", "replace")[-300:]))
+        raise SubHubError("ffmpeg could not take this subtitle out of the video (see subhub.log)")
+    data = out.read_bytes()
+    out.unlink()
+    if len(data) > MAX_SUB_FILE:
+        raise SubHubError("The embedded subtitle is too large")
+    return data
+
+
+KNOWN_FPS = (23.976, 24.0, 25.0, 29.97, 30.0)
+
+
+def fps_factor(sub_fps: float | None, video_fps: float | None) -> float | None:
+    """Factor to multiply subtitle times when the subtitle was made for another frame rate."""
+    if not sub_fps or not video_fps:
+        return None
+    def snap(v):
+        best = min(KNOWN_FPS, key=lambda k: abs(k - v))
+        return best if abs(best - v) < 0.05 else None
+    a, b = snap(sub_fps), snap(video_fps)
+    if not a or not b or a == b or {a, b} == {23.976, 24.0}:
+        return None          # 23.976 vs 24 is too small to matter
+    return round(a / b, 6)
+
+
+def scale_srt(text: str, factor: float) -> str:
+    def fix(m: re.Match) -> str:
+        h, mi, se, mse = (int(x) for x in m.groups())
+        t = max(0, round((((h * 60 + mi) * 60 + se) * 1000 + mse) * factor))
+        return f"{t // 3600000:02d}:{t // 60000 % 60:02d}:{t // 1000 % 60:02d},{t % 1000:03d}"
+    cues = parse_srt(text)
+    for c in cues:
+        c.timing = TIME_RE.sub(fix, c.timing)
+    return compose_srt(cues)
+
+
 def movie_hash(path: Path) -> str:
     """OpenSubtitles hash: file size + sum of the first and last 64 KB as uint64."""
     try:
@@ -397,6 +643,7 @@ class Source:
 class OpenSubtitles(Source):
     """Official REST API. Docs: https://opensubtitles.stoplight.io/"""
     type_ = "opensubtitles"
+    quota: tuple[int, str] | None = None     # (downloads left today, reset time) after a download
 
     def _headers(self) -> dict:
         return {"Api-Key": self.secret("api_key"), "Accept": "application/json"}
@@ -420,12 +667,12 @@ class OpenSubtitles(Source):
 
     def _variants(self, q: Query) -> list[dict]:
         """Search like VLSub: by file hash, by IMDb id and by name. Merge the results."""
-        base = {"languages": ",".join(sorted(q.languages))}
+        base = {} if q.any_lang else {"languages": ",".join(sorted(q.languages))}
         if q.is_episode:
             base.update(season_number=q.season, episode_number=q.episode)
         out = []
         if q.moviehash:
-            out.append({"languages": base["languages"], "moviehash": q.moviehash})
+            out.append({k: v for k, v in base.items() if k == "languages"} | {"moviehash": q.moviehash})
         if q.imdb:
             out.append(dict(base, **{"parent_imdb_id" if q.is_episode else "imdb_id": int(q.imdb[2:])}))
         if q.title:
@@ -471,7 +718,10 @@ class OpenSubtitles(Source):
                 continue
             exact = bool(a.get("moviehash_match")) or (by_hash and a.get("moviehash_match") is None)
             release = str(a.get("release") or files[0].get("file_name") or "OpenSubtitles")
-            results.append(Result(self.name, lang, release, {"file_id": files[0]["file_id"]},
+            ref = {"file_id": files[0]["file_id"]}
+            if isinstance(a.get("fps"), (int, float)) and a["fps"] > 0:
+                ref["fps"] = round(float(a["fps"]), 3)
+            results.append(Result(self.name, lang, release, ref,
                                   int(a.get("download_count") or 0), exact,
                                   date=str(a.get("upload_date") or "")[:10],
                                   hi=bool(a.get("hearing_impaired"))))
@@ -501,6 +751,8 @@ class OpenSubtitles(Source):
             headers["Authorization"] = f"Bearer {token}"
         data = self.http.get_json(f"{base}/download", method="POST", headers=headers,
                                   json_body={"file_id": file_id})
+        if isinstance(data.get("remaining"), int):
+            self.quota = (data["remaining"], str(data.get("reset_time") or "")[:40])
         link = data.get("link")
         if not isinstance(link, str) or not link.startswith("https://"):
             msg = data.get("message") or "OpenSubtitles did not return a download link"
@@ -517,9 +769,10 @@ class SubDL(Source):
         # SECURITY: SubDL accepts the key only as a query parameter. The URL is
         # sent over HTTPS and is never printed or logged (see Http.request).
         params = {"api_key": self.secret("api_key"),
-                  "languages": ",".join(l.split("-")[0].upper() for l in q.languages),
                   "subs_per_page": 30,
                   "type": "tv" if q.is_episode else "movie"}
+        if not q.any_lang:
+            params["languages"] = ",".join(l.split("-")[0].upper() for l in q.languages)
         if q.imdb:
             params["imdb_id"] = q.imdb
         else:
@@ -552,7 +805,7 @@ class SubDL(Source):
                 raise
             # The IMDb id may belong to another title with the same name: retry by name.
             data = self._call(Query(title=q.title, year=q.year, season=q.season,
-                                    episode=q.episode, languages=q.languages))
+                                    episode=q.episode, languages=q.languages, any_lang=q.any_lang))
         results = []
         for s in data.get("subtitles") or []:
             url = str(s.get("url") or "")
@@ -722,36 +975,64 @@ class SubtitleCat(Source):
     type_ = "subtitlecat"
     max_pages = 6
 
-    PAGE_RE = re.compile(r'href="(?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"#?<>]+\.html)"', re.I)
-    SRT_RE = re.compile(
-        r'href="(?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"#?<>/]+?-([a-z]{2,3}(?:-[A-Za-z0-9]{2,4})?)\.srt)"',
-        re.I)
+    PAGE_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"'#?<>]+\.html)["']""", re.I)
+    SRT_RE = re.compile(r"""href=["'](?:https://[A-Za-z0-9.-]+)?(/subs/\d+/[^"'#?<>/]+?\.srt)["']""", re.I)
+    # The language is the last "-xx" or "-xx-RR" before .srt. Case matters: the site
+    # writes languages in lower case and regions in upper case ("-zh-CN", "-es-419"),
+    # so a release group such as "-HW" or "-ntb" is not taken for a language.
+    LANG_SUFFIX = re.compile(r"-([a-z]{2,3})(?:-([A-Z]{2}|\d{3}))?\.srt$")
 
     @staticmethod
     def norm_lang(code: str) -> str:
         code = code.lower()
         return {"iw": "he", "zh-cn": "zh", "zh-tw": "zh"}.get(code, code)
 
+    def _find_pages(self, term: str) -> list[str]:
+        page = self.http.get_text(f"{self.base}/index.php?{urllib.parse.urlencode({'search': term})}")
+        return list(dict.fromkeys(self.PAGE_RE.findall(page)))
+
+    @staticmethod
+    def _same_episode(path: str, q: Query) -> bool:
+        name = urllib.parse.unquote(path).lower()
+        s_, e_ = q.season, q.episode
+        return bool(re.search(rf"s0?{s_}[ ._-]?e0?{e_}(?!\d)", name) or re.search(rf"\b{s_}x0?{e_}(?!\d)", name))
+
     def search(self, q: Query) -> list[Result]:
         if not q.title:
             return []
-        term = f"{q.title} {episode_tag(q)}".strip()
-        page = self.http.get_text(f"{self.base}/index.php?{urllib.parse.urlencode({'search': term})}")
-        pages = list(dict.fromkeys(self.PAGE_RE.findall(page)))[: self.max_pages]
+        pages = self._find_pages(f"{q.title} {episode_tag(q)}".strip())
+        if not pages and q.is_episode:
+            # Some names use other episode formats: search by title, keep this episode.
+            pages = [p for p in self._find_pages(q.title) if self._same_episode(p, q)]
+        if q.is_episode:
+            pages = [p for p in pages if self._same_episode(p, q)] or pages
+        pages = pages[: self.max_pages]
         if not pages:
             return []
         results: list[Result] = []
+        failed = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             for links in pool.map(self._page_links, pages):
+                if links is None:
+                    failed += 1
+                    continue
                 results.extend(self._pick(links, q))
+        if failed == len(pages):
+            raise SubHubError("the subtitle pages could not be opened")
         return results
 
-    def _page_links(self, path: str) -> list[tuple[str, str]]:
+    def _page_links(self, path: str) -> list[tuple[str, str]] | None:
         try:
             text = self.http.get_text(self.base + path)
         except SubHubError:
-            return []
-        return [(p, self.norm_lang(l)) for p, l in dict.fromkeys(self.SRT_RE.findall(text))]
+            return None
+        out = []
+        for path in dict.fromkeys(self.SRT_RE.findall(text)):
+            m = self.LANG_SUFFIX.search(path)
+            if m:
+                code = m.group(1) + (f"-{m.group(2)}" if m.group(2) else "")
+                out.append((path, self.norm_lang(code)))
+        return out
 
     def _pick(self, links: list[tuple[str, str]], q: Query) -> list[Result]:
         wanted = [(p, l) for p, l in links if l in q.languages]
@@ -764,7 +1045,7 @@ class SubtitleCat(Source):
             if not LANG_RE.match(lang):
                 continue
             release = urllib.parse.unquote(path.rsplit("/", 1)[-1])
-            release = re.sub(r"-[a-zA-Z-]+\.srt$", "", release)
+            release = self.LANG_SUFFIX.sub("", release)
             out.append(Result(self.name, lang, release, {"path": path}))
         return out
 
@@ -810,7 +1091,7 @@ class YifySubtitles(Source):
         out, seen = [], set()
         for slug, inner in self.LINK_RE.findall(page):
             lang = self.lang_of(slug)
-            if slug in seen or lang not in q.languages:
+            if slug in seen or not lang or (lang not in q.languages and not q.any_lang):
                 continue
             seen.add(slug)
             text = html.unescape(re.sub(r"<[^>]+>", " ", inner))
@@ -871,6 +1152,62 @@ class Podnapisi(Source):
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", pid):
             raise SubHubError("Invalid Podnapisi subtitle id")
         return self.http.request(f"{self.base}/subtitles/{pid}/download?container=zip")
+
+
+class MovieSubtitlesOrg(Source):
+    """moviesubtitles.org: movies only, no API (HTML pages), no Hebrew.
+
+    Search: POST search.php (q). Movie page: /movie-<id>.html lists subtitles
+    as a flag image (language) + a link /subtitle-<id>.html with the release in
+    parentheses. Download: /download-<id>.html redirects to a zip file.
+    """
+    type_ = "moviesubtitles"
+    FLAG_LANG = {"gr": "el", "br": "pt", "ua": "uk"}
+    MOVIE_RE = re.compile(r'href="/?(movie-(\d+)\.html)"[^>]*>([^<]{1,200})</a>', re.I)
+    SUB_RE = re.compile(r'alt="([a-z]{2})"[^>]*>\s*<a href="/?subtitle-(\d+)\.html"[^>]*>\s*<b>([^<]{1,300})</b>',
+                        re.I)
+    VOTES_RE = re.compile(r'color:red">(\d+)</span>/<span style="color:green">(\d+)', re.I)
+
+    @staticmethod
+    def _norm(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+    def _movies(self, q: Query) -> list[str]:
+        page = self.http.request(f"{self.base}/search.php", method="POST", form={"q": q.title},
+                                 error_body_ok=True).decode("utf-8", "replace")
+        found = []
+        want = self._norm(q.title)
+        for path, _id, label in self.MOVIE_RE.findall(page):
+            m = re.match(r"^(.*?)\s*\((\d{4})\)\s*$", html.unescape(label).strip())
+            name, year = (m.group(1), int(m.group(2))) if m else (label, None)
+            exact = self._norm(name) == want
+            if q.year and year and year != q.year:
+                continue
+            found.append((0 if exact else 1, path))
+        return [p for _, p in sorted(found)][:2]
+
+    def search(self, q: Query) -> list[Result]:
+        if q.is_episode or not q.title:
+            return []
+        out = []
+        for path in self._movies(q):
+            page = self.http.get_text(f"{self.base}/{path}")
+            for m in self.SUB_RE.finditer(page):
+                lang = self.FLAG_LANG.get(m.group(1).lower(), m.group(1).lower())
+                if lang not in q.languages and not q.any_lang:
+                    continue
+                text = html.unescape(m.group(3)).strip()
+                rel = re.search(r"\(([^()]+)\)\s*$", text)
+                votes = self.VOTES_RE.search(page[m.end(): m.end() + 400])
+                good = int(votes.group(2)) if votes else 0
+                out.append(Result(self.name, lang, rel.group(1) if rel else text, {"id": int(m.group(2))}, good))
+        return out
+
+    def download(self, ref: dict) -> bytes:
+        sid = ref.get("id")
+        if not isinstance(sid, int):
+            raise SubHubError("Invalid moviesubtitles.org subtitle id")
+        return self.http.request(f"{self.base}/download-{sid}.html")
 
 
 def dig(obj, path: str):
@@ -987,7 +1324,7 @@ class Generic(Source):
 
 
 TYPE_CLASSES = {c.type_: c for c in (OpenSubtitles, SubDL, Wizdom, Ktuvit, SubtitleCat,
-                                       Podnapisi, YifySubtitles, Generic)}
+                                       Podnapisi, YifySubtitles, MovieSubtitlesOrg, Generic)}
 
 
 def load_config() -> dict:
@@ -1075,7 +1412,28 @@ def search_all(q: Query, sources: dict[str, Source],
             if err:
                 warnings.append((active[name].label, err))
 
+    # Nothing in the wanted languages: search again in any language. Such a
+    # subtitle can be translated (the list marks it "translate").
+    if not q.any_lang and not any(r.lang in q.languages for r in results):
+        q_any = dataclasses.replace(q, any_lang=True)
+        second = {n: s for n, s in active.items()
+                  if s.type_ in ("opensubtitles", "subdl", "yify", "moviesubtitles")}
+
+        def run_any(item):
+            name, src = item
+            if src.needs_imdb and not q_any.imdb:
+                return []
+            try:
+                return src.search(q_any)
+            except Exception:  # noqa: BLE001 - the first pass already reported errors
+                return []
+        if second:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(second)) as pool:
+                for found in pool.map(run_any, second.items()):
+                    results.extend(found)
+
     order = {lang: i for i, lang in enumerate(q.languages)}
+    order.setdefault("en", len(order))      # English first among the others: easy to translate
     priority = {name: i for i, name in enumerate(sources)}  # order in Settings
     for r in results:
         r.hi = r.hi or is_hi(r.release)
@@ -1497,6 +1855,16 @@ def action_search(req: dict, http: Http) -> None:
     video = uri_to_path(str(req.get("media_uri") or ""))
     video_name = video.name if video is not None else ""
     results, warnings = search_all(q, sources, video_name)
+    info = video_info(video)
+    embedded = []
+    for t in (info.subs if info else []):
+        emit("M", t.index + 1, t.lang or "?", t.codec, t.name, int(t.default), int(t.is_text))
+        if t.is_text:
+            label = f"track {t.index + 1}" + (f" {t.name}" if t.name else "")
+            embedded.append(Result("embedded", t.lang if LANG_RE.match(t.lang or "") else "xx",
+                                   label, {"track": t.index}))
+    order = {l: i for i, l in enumerate(q.languages)}
+    results = sorted(embedded, key=lambda r: order.get(r.lang, 99)) + results
     year = f"({q.year})" if q.year else ""
     emit("INFO", " ".join(x for x in (q.title, year, episode_tag(q), q.imdb) if x))
     counts: dict[str, int] = {}
@@ -1508,7 +1876,8 @@ def action_search(req: dict, http: Http) -> None:
     for name, msg in warnings:
         emit("W", name, msg)
     for r in results:
-        label = sources[r.source].label if r.source in sources else r.source
+        label = sources[r.source].label if r.source in sources else (
+            "In the video" if r.source == "embedded" else r.source)
         emit("R", r.token(), label, r.lang, r.release, r.downloads, r.date,
              int(r.hi), r.score, int(r.exact))
     if video is not None and video.parent.is_dir():
@@ -1521,18 +1890,105 @@ def action_search(req: dict, http: Http) -> None:
         emit("ERR", "No subtitles found")
 
 
+def download_result(tok: dict, http: Http, media_uri: str, work_dir: Path,
+                    sources: dict | None = None) -> tuple[Path, str, Source | None]:
+    """Download (or extract) one result and save it next to the video.
+
+    Returns (path, note, source). The note says what SubHub fixed (frame rate).
+    """
+    video = uri_to_path(media_uri) if media_uri else None
+    note, src = "", None
+    if tok.get("s") == "embedded":
+        if video is None or not video.is_file():
+            raise SubHubError("The video file is not available")
+        data, ext = extract_track(video, int(tok["r"].get("track", 0)), work_dir), ".srt"
+    else:
+        sources = sources if sources is not None else build_sources(http)
+        src = sources.get(str(tok.get("s")))
+        if src is None:
+            raise SubHubError("This service was removed or turned off in Settings. Search again.")
+        q = build_query({"title": tok.get("n") or "x"})
+        data, ext = extract_subtitle(src.download(tok["r"]), q)
+    text = decode_text(data, tok["l"])
+    if ext == ".srt" and tok["r"].get("fps"):
+        info = video_info(video)
+        factor = fps_factor(tok["r"].get("fps"), info.fps if info else None)
+        if factor:
+            text = scale_srt(text, factor)
+            note = f"frame rate fixed ({tok['r']['fps']:g} -> {info.fps:g} fps)"
+    path = write_output(text, media_uri, work_dir / "subs", ext, str(tok.get("n") or "subtitle"))
+    return path, note, src
+
+
 def action_download(req: dict, http: Http, work_dir: Path) -> None:
     tok = decode_token(str(req.get("token") or ""))
+    path, note, src = download_result(tok, http, str(req.get("media_uri") or ""), work_dir)
+    emit("OK", path, note)
+    if isinstance(src, OpenSubtitles) and src.quota:
+        emit("Q", src.label, src.quota[0], src.quota[1])
+
+
+def action_batch(req: dict, http: Http, work_dir: Path) -> None:
+    """Background job: subtitles for every video in the folder of the open video.
+
+    A video is skipped when it already has a subtitle file with its name, or an
+    embedded track in the first language. Only EXACT or BEST matches in the
+    first language are downloaded: a wrong subtitle is worse than none.
+    """
+    name = "batch_status.txt"
+    video = uri_to_path(str(req.get("media_uri") or ""))
+    if video is None or not video.parent.is_dir():
+        raise SubHubError("Open a local video first: SubHub uses its folder")
+    langs = [l for l in (req.get("languages") or []) if isinstance(l, str) and LANG_RE.match(l)] or ["he", "en"]
+    files = sorted(f for f in video.parent.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTS)
+    files = files[:MAX_BATCH]
     sources = build_sources(http)
-    src = sources.get(str(tok.get("s")))
-    if src is None:
-        raise SubHubError("This service was removed or turned off in Settings. Search again.")
-    q = build_query({"title": tok.get("n") or "x"})
-    raw = src.download(tok["r"])
-    data, ext = extract_subtitle(raw, q)
-    text = decode_text(data, tok["l"])
-    path = write_output(text, str(req.get("media_uri") or ""), work_dir / "subs", ext,
-                        str(tok.get("n") or "subtitle"))
+    loaded = skipped = missing = 0
+    stopped = ""
+    for i, f in enumerate(files):
+        write_status(work_dir, "RUNNING", f"{i}/{len(files)}", name=name)
+        if any(f.with_suffix(ext).is_file() for ext in SUB_EXTS):
+            skipped += 1
+            continue
+        info = mkv_info(f)
+        if info and any(t.lang == langs[0] for t in info.subs):
+            skipped += 1
+            continue
+        q = build_query({"title": f.name, "languages": langs, "media_uri": f.as_uri()})
+        results, _ = search_all(q, sources, f.name)
+        best = next((r for r in results if r.lang == langs[0] and r.source != "embedded"
+                     and (r.exact or r.score >= 50)), None)
+        if best is None:
+            missing += 1
+            continue
+        try:
+            _, _, src = download_result({"s": best.source, "l": best.lang, "n": best.release, "r": best.ref},
+                                        http, f.as_uri(), work_dir, sources)
+            loaded += 1
+            if isinstance(src, OpenSubtitles) and src.quota and src.quota[0] <= 0:
+                stopped = "OpenSubtitles daily limit reached"
+                break
+        except SubHubError:
+            missing += 1
+        time.sleep(1)     # be polite to the sites
+    summary = f"{loaded} loaded, {missing} without a good match, {skipped} already had subtitles"
+    if stopped:
+        summary += f" ({stopped})"
+    write_status(work_dir, "DONE", str(video.parent), summary, name=name)
+    emit("OK", summary)
+
+
+def action_scale(req: dict, http: Http, work_dir: Path) -> None:
+    """Manual frame-rate fix: multiply all times by from_fps / to_fps."""
+    path = _sub_path(req)
+    try:
+        a, b = float(req.get("from_fps") or 0), float(req.get("to_fps") or 0)
+    except ValueError:
+        raise SubHubError("Invalid frame rate") from None
+    if not (10 < a < 121 and 10 < b < 121):
+        raise SubHubError("Invalid frame rate")
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    overwrite_text(path, scale_srt(text, a / b))
     emit("OK", path)
 
 
@@ -1775,7 +2231,7 @@ def cleanup(work_dir: Path) -> None:
 ACTIONS = {"search": lambda r, h, w: action_search(r, h),
            "download": action_download, "translate": action_translate,
            "estimate": action_estimate, "shift": action_shift, "sync": action_sync,
-           "update_check": action_update_check}
+           "update_check": action_update_check, "scale": action_scale, "batch": action_batch}
 
 
 def run_request(req: dict, work_dir: Path) -> bool:
@@ -1791,15 +2247,14 @@ def run_request(req: dict, work_dir: Path) -> bool:
         log_error(work_dir, e)
         if action == "translate":
             write_status(work_dir, "ERROR", str(e))
-        if action == "sync":
-            write_status(work_dir, "ERROR", str(e), name="sync_status.txt")
+        if action in ("sync", "batch"):
+            write_status(work_dir, "ERROR", str(e), name=f"{action}_status.txt")
         emit("ERR", str(e))
     except Exception as e:  # noqa: BLE001
         # SECURITY: show a generic message. Details go to the local log only.
         log_error(work_dir, e)
-        if action in ("translate", "sync"):
-            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log",
-                         name="translate_status.txt" if action == "translate" else "sync_status.txt")
+        if action in ("translate", "sync", "batch"):
+            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log", name=f"{action}_status.txt")
         emit("ERR", "Unexpected error. See subhub.log in the SubHub data folder")
     return False
 
@@ -1845,7 +2300,7 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
                 emit("ERR", "The request file is not valid")
             else:
                 run_request(req, Path(str(req.get("work_dir") or work_dir)))
-                if req.get("action") in ("translate", "sync"):
+                if req.get("action") in ("translate", "sync", "batch"):
                     return       # the result is in the status file
             write_atomic(job.with_suffix(".out"), "\n".join(_TLS.out) + "\n")
         finally:

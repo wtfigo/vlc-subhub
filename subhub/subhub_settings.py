@@ -16,7 +16,8 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+import json
+from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub  # noqa: E402
@@ -346,7 +347,8 @@ class SettingsApp(ttk.Frame):
         for text, cmd in (("Add...", self.add), ("Edit...", self.edit), ("Delete", self.delete),
                           (None, None), ("Move up", lambda: self.move(-1)),
                           ("Move down", lambda: self.move(1)), (None, None),
-                          ("On / Off", self.toggle), ("Test", self.test)):
+                          ("On / Off", self.toggle), ("Test", self.test), (None, None),
+                          ("Export...", self.export), ("Import...", self.import_)):
             if text is None:
                 ttk.Separator(side).pack(fill="x", pady=6)
             else:
@@ -450,6 +452,39 @@ class SettingsApp(ttk.Frame):
         def done(ok, msg):
             self.status.config(text=f"{svc['name']}: " + ("✓ " if ok else "✗ ") + msg)
         run_test_async(self.master, svc, done)
+
+    def export(self):
+        path = filedialog.asksaveasfilename(parent=self.master, title="Export SubHub settings",
+                                            defaultextension=".json", initialfile="subhub-settings.json",
+                                            filetypes=[("SubHub settings", "*.json")])
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(cfgmod.export_config(self.cfg), indent=2, ensure_ascii=False),
+                                  encoding="utf-8")
+        except OSError as e:
+            messagebox.showerror("SubHub", f"Could not export: {e}", parent=self.master)
+            return
+        self.status.config(text="Exported without passwords and keys. Add them again on the other computer.")
+
+    def import_(self):
+        path = filedialog.askopenfilename(parent=self.master, title="Import SubHub settings",
+                                          filetypes=[("SubHub settings", "*.json")])
+        if not path:
+            return
+        try:
+            if Path(path).stat().st_size > 1024 * 1024:
+                raise cfgmod.ConfigError("The file is too large")
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            updated, added, problems = cfgmod.import_config(self.cfg, data)
+        except (OSError, ValueError, cfgmod.ConfigError) as e:
+            messagebox.showerror("SubHub", f"Could not import: {e}", parent=self.master)
+            return
+        self.refresh()
+        note = f"Imported: {updated} updated, {added} added."
+        if problems:
+            note += " Notes: " + "; ".join(problems[:3])
+        self.mark_dirty(note)
 
     def save(self) -> bool:
         problems = []

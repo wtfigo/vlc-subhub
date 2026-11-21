@@ -742,7 +742,7 @@ class NewSourceTests(unittest.TestCase):
                                           subhub_config.new_service("anthropic")]}
         self.assertTrue(subhub_config.migrate(cfg))
         types = [s["type"] for s in cfg["services"]]
-        self.assertEqual(types, ["wizdom", "podnapisi", "yify", "anthropic"])
+        self.assertEqual(types, ["wizdom", "podnapisi", "yify", "moviesubtitles", "anthropic"])
         self.assertFalse(next(s for s in cfg["services"] if s["type"] == "podnapisi")["enabled"])
         self.assertFalse(subhub_config.migrate(cfg))
 
@@ -797,3 +797,251 @@ class MaintenanceTests(unittest.TestCase):
             subhub.cleanup(Path(d))
             self.assertFalse(old.exists())
             self.assertTrue(new.exists())
+
+
+def ebml(eid: int, payload: bytes) -> bytes:
+    """Tiny EBML writer for tests: id bytes + 8-byte size + payload."""
+    idb = eid.to_bytes((eid.bit_length() + 7) // 8, "big")
+    return idb + bytes([0x01]) + len(payload).to_bytes(7, "big") + payload
+
+
+def make_mkv(subs, fps_ns=41708333, duration_ms=2700000.0):
+    import struct as st
+    info = ebml(0x1549A966, ebml(0x2AD7B1, (1000000).to_bytes(3, "big")) + ebml(0x4489, st.pack(">d", duration_ms)))
+    video = ebml(0xAE, ebml(0xD7, b"\x01") + ebml(0x83, b"\x01") + ebml(0x86, b"V_MPEG4/ISO/AVC")
+                 + ebml(0x23E383, fps_ns.to_bytes(4, "big")))
+    tracks = video
+    for i, (lang, codec, name) in enumerate(subs):
+        tracks += ebml(0xAE, ebml(0xD7, bytes([i + 2])) + ebml(0x83, b"\x11") + ebml(0x86, codec.encode())
+                       + ebml(0x22B59C, lang.encode()) + ebml(0x536E, name.encode()))
+    segment = ebml(0x18538067, info + ebml(0x1654AE6B, tracks) + ebml(0x1F43B675, b"\x00" * 16))
+    return ebml(0x1A45DFA3, ebml(0x4282, b"matroska")) + segment
+
+
+class VideoInfoTests(unittest.TestCase):
+    def test_mkv_tracks_fps_duration(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.mkv"
+            p.write_bytes(make_mkv([("eng", "S_TEXT/UTF8", "English"), ("heb", "S_HDMV/PGS", ""),
+                                    ("fre", "S_TEXT/ASS", "Forced")]))
+            info = subhub.mkv_info(p)
+            self.assertAlmostEqual(info.fps, 23.976, places=2)
+            self.assertAlmostEqual(info.duration, 2700.0, places=1)
+            self.assertEqual([(t.index, t.lang, t.is_text) for t in info.subs],
+                             [(0, "en", True), (1, "he", False), (2, "fr", True)])
+
+    def test_not_mkv(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.mp4"
+            p.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 100)
+            self.assertIsNone(subhub.mkv_info(p))
+
+    def test_fps_factor_and_scale(self):
+        self.assertAlmostEqual(subhub.fps_factor(25.0, 23.976), 25 / 23.976, places=5)
+        self.assertIsNone(subhub.fps_factor(23.976, 24.0))
+        self.assertIsNone(subhub.fps_factor(None, 25))
+        out = subhub.scale_srt(SRT, 2.0)
+        self.assertIn("00:00:02,000 --> 00:00:04,000", out)
+
+    def test_search_lists_embedded_tracks(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Show.S01E02.mkv"
+            video.write_bytes(make_mkv([("eng", "S_TEXT/UTF8", "")]))
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                subhub.action_search({"title": "Show S01E02", "media_uri": video.as_uri(), "sources": ["none"]},
+                                     FakeHttp({}))
+            finally:
+                sys.stdout = old
+            out = buf.getvalue()
+            self.assertIn("M\t1\ten\tS_TEXT/UTF8", out)
+            r_line = next(l for l in out.splitlines() if l.startswith("R\t"))
+            self.assertIn("In the video", r_line)
+            tok = subhub.decode_token(r_line.split("\t")[1])
+            self.assertEqual((tok["s"], tok["r"]), ("embedded", {"track": 0}))
+
+    def test_extract_needs_ffmpeg(self):
+        old = subhub.find_ffmpeg
+        subhub.find_ffmpeg = lambda: ""
+        try:
+            with self.assertRaisesRegex(subhub.SubHubError, "ffmpeg"):
+                subhub.extract_track(Path("/nonexistent.mkv"), 0, Path(tempfile.gettempdir()))
+        finally:
+            subhub.find_ffmpeg = old
+
+
+class CoverageTests(unittest.TestCase):
+    def test_subtitlecat_episode_fallback_and_quotes(self):
+        none_html = "<p>0 subtitles found</p>"
+        title_html = ("<a href='/subs/1761/Le.Charles.2026.S01E02.FRENCH.AD.1080p-HW.html'>a</a>"
+                      "<a href='/subs/1761/Le.Charles.2026.S01E03.FRENCH.AD.1080p-HW.html'>b</a>")
+        page = "<a href='https://www.subtitlecat.com/subs/1761/Le.Charles.2026.S01E02.FRENCH.AD.1080p-HW-en.srt'>en</a>"
+
+        class H(FakeHttp):
+            def get_text(self, url, **kw):
+                self.calls.append(url)
+                if "search=Le+Charles+S01E02" in url:
+                    return none_html
+                if "search=Le+Charles" in url:
+                    return title_html
+                if "S01E02" in url:
+                    return page
+                raise subhub.SubHubError("HTTP error 404")
+        http = H({})
+        res = subhub.SubtitleCat(http).search(subhub.Query(title="Le Charles", season=1, episode=2, languages=["he"]))
+        self.assertEqual([(r.lang, r.ref["path"]) for r in res],
+                         [("en", "/subs/1761/Le.Charles.2026.S01E02.FRENCH.AD.1080p-HW-en.srt")])
+        self.assertFalse(any("S01E03" in c for c in http.calls))
+
+    def test_subtitlecat_reports_blocked_pages(self):
+        class H(FakeHttp):
+            def get_text(self, url, **kw):
+                if "index.php" in url:
+                    return '<a href="/subs/1/X.S01E01.html">x</a>'
+                raise subhub.SubHubError("HTTP error 403")
+        with self.assertRaisesRegex(subhub.SubHubError, "could not be opened"):
+            subhub.SubtitleCat(H({})).search(subhub.Query(title="X", season=1, episode=1, languages=["en"]))
+
+    def test_any_language_second_pass(self):
+        subhub_config.os.environ["OPENSUBTITLES_API_KEY"] = "k"
+        calls = []
+
+        class H(FakeHttp):
+            def get_json(self, url, **kw):
+                calls.append(url)
+                if "languages=" in url:
+                    return {"data": []}
+                return {"data": [{"attributes": {"language": "fr", "release": "Le.Charles.S01E02",
+                                                 "files": [{"file_id": 5}]}}]}
+        svc = subhub_config.new_service("opensubtitles")
+        sources = subhub.build_sources(H({}), cfg_with(svc))
+        res, _ = subhub.search_all(subhub.Query(title="Le Charles", season=1, episode=2, languages=["he"]), sources)
+        self.assertEqual([(r.lang, r.ref["file_id"]) for r in res], [("fr", 5)])
+        self.assertTrue(any("languages=" not in c for c in calls))
+
+    def test_download_fixes_fps_and_reports_quota(self):
+        subhub_config.os.environ["OPENSUBTITLES_API_KEY"] = "k"
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(make_mkv([]))          # 23.976 fps
+            http = FakeHttp({"https://api.opensubtitles.com/api/v1/download":
+                             {"link": "https://dl.example/x.srt", "remaining": 7, "reset_time": "11 hours"},
+                             "https://dl.example/x.srt": SRT.encode()})
+            svc = subhub_config.new_service("opensubtitles")
+            svc["id"] = "opensubtitles"
+            subhub_config.save(cfg_with(svc))
+            tok = subhub.Result("opensubtitles", "en", "Movie", {"file_id": 1, "fps": 25.0}).token()
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                subhub.action_download({"token": tok, "media_uri": video.as_uri()}, http, Path(d) / "data")
+            finally:
+                sys.stdout = old
+                subhub_config.CONFIG_PATH.unlink()
+            out = buf.getvalue()
+            self.assertIn("frame rate fixed (25 -> 23.976 fps)", out)
+            self.assertIn("Q\tOpenSubtitles\t7\t11 hours", out)
+            self.assertIn("00:00:01,043 --> 00:00:02,085", (Path(d) / "Movie.srt").read_text(encoding="utf-8-sig"))
+
+    def test_batch(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            for n in ("Show.S01E01.WEB-GRP.mkv", "Show.S01E02.WEB-GRP.mkv", "Show.S01E03.WEB-GRP.mkv"):
+                (folder / n).write_bytes(b"")
+            (folder / "Show.S01E03.WEB-GRP.srt").write_text("x")          # already has one
+
+            class Src:
+                type_, name, label, needs_imdb = "fake", "fake", "Fake", False
+
+                def available(self):
+                    return True, ""
+
+                def search(self, q):
+                    if q.episode == 1:
+                        return [subhub.Result("fake", "he", "Show.S01E01.WEB-GRP", {"id": 1})]
+                    return [subhub.Result("fake", "he", "Other.Release-XYZ", {"id": 2})]   # no good match
+
+                def download(self, ref):
+                    return SRT.encode()
+            old_build, old_sleep = subhub.build_sources, subhub.time.sleep
+            subhub.build_sources = lambda http, cfg=None, ids=None: {"fake": Src()}
+            subhub.time.sleep = lambda s: None
+            out = io.StringIO()
+            old = sys.stdout
+            sys.stdout = out
+            try:
+                subhub.action_batch({"media_uri": (folder / "Show.S01E01.WEB-GRP.mkv").as_uri(),
+                                     "languages": ["he"]}, FakeHttp({}), folder / "data")
+            finally:
+                sys.stdout = old
+                subhub.build_sources, subhub.time.sleep = old_build, old_sleep
+            self.assertTrue((folder / "Show.S01E01.WEB-GRP.srt").is_file())
+            self.assertFalse((folder / "Show.S01E02.WEB-GRP.srt").exists())
+            status = (folder / "data" / "batch_status.txt").read_text(encoding="utf-8")
+            self.assertIn("1 loaded, 1 without a good match, 1 already had subtitles", status)
+
+
+class ExportImportTests(unittest.TestCase):
+    def test_export_has_no_secrets_and_import_keeps_existing(self):
+        a = subhub_config.new_service("subdl")
+        a["id"] = "subdl"
+        subhub_config.set_secret(a, "api_key", "keep-me-123")
+        cfg = cfg_with(a)
+        exported = subhub_config.export_config(cfg)
+        self.assertNotIn("keep-me", json.dumps(exported))
+        self.assertNotIn("fake:", json.dumps(exported))
+        exported["services"][0]["name"] = "SubDL renamed"
+        g = subhub_config.new_service("generic", "New site")
+        g["id"] = "generic-abc"
+        g["url"] = "http://insecure.example"
+        exported["services"].append(subhub_config.export_config(cfg_with(g))["services"][0])
+        updated, added, problems = subhub_config.import_config(cfg, exported)
+        self.assertEqual((updated, added), (1, 1))
+        self.assertEqual(cfg["services"][0]["name"], "SubDL renamed")
+        self.assertEqual(subhub_config.get_secret(cfg["services"][0], "api_key"), "keep-me-123")
+        self.assertFalse(cfg["services"][1]["enabled"])
+        self.assertTrue(problems)
+
+    def test_import_rejects_other_files(self):
+        with self.assertRaises(subhub_config.ConfigError):
+            subhub_config.import_config(cfg_with(), {"services": []})
+
+
+class MovieSubtitlesOrgTests(unittest.TestCase):
+    SEARCH = ('<a href="/movie-12199.html">Paddington (2015)</a><br>'
+              '<a href="/movie-23716.html">Paddington 2 (2017)</a>')
+    MOVIE = ('<tr><td><a href="/subtitle-90396.html" title="Download english subtitles"><div class="subtitle">'
+             '<div style="margin-bottom:0.5em; padding:3px;"><img src="images/flags/en.gif" width="18" height="12" '
+             'alt="en" border=0 hspace=4><a href="/subtitle-90396.html"><b>Paddington 2 2017 english subtitles '
+             '(WEB.ShAaNiG)</b><div style="float:right; margin:0 2px;"><span style="color:black; font-weight:bold">'
+             '<span style="color:red">89</span>/<span style="color:green">46</span></span></div>'
+             '<img src="images/flags/gr.gif" alt="gr" border=0><a href="/subtitle-90400.html"><b>Paddington 2 greek '
+             'subtitles (BluRay)</b>')
+
+    def test_search_and_download(self):
+        class H(FakeHttp):
+            def request(self, url, **kw):
+                self.calls.append((url, kw.get("method"), kw.get("form")))
+                if url.endswith("/search.php"):
+                    return MovieSubtitlesOrgTests.SEARCH.encode()
+                if url.endswith("/download-90396.html"):
+                    return b"PK\x03\x04zip"
+                raise subhub.SubHubError("HTTP error 404")
+
+            def get_text(self, url, **kw):
+                self.calls.append((url, None, None))
+                return MovieSubtitlesOrgTests.MOVIE if url.endswith("movie-23716.html") else ""
+        http = H({})
+        src = subhub.MovieSubtitlesOrg(http)
+        res = src.search(subhub.Query(title="Paddington 2", year=2017, languages=["en", "el"]))
+        self.assertEqual([(r.lang, r.release, r.ref, r.downloads) for r in res],
+                         [("en", "WEB.ShAaNiG", {"id": 90396}, 46), ("el", "BluRay", {"id": 90400}, 0)])
+        self.assertEqual(http.calls[0], ("https://www.moviesubtitles.org/search.php", "POST", {"q": "Paddington 2"}))
+        self.assertTrue(src.download({"id": 90396}).startswith(b"PK"))
+        self.assertEqual(src.search(subhub.Query(title="X", season=1, episode=1)), [])
+
+    def test_migration_v4(self):
+        cfg = {"version": 3, "services": [subhub_config.new_service("anthropic")]}
+        self.assertTrue(subhub_config.migrate(cfg))
+        self.assertEqual([s["type"] for s in cfg["services"]], ["moviesubtitles", "anthropic"])

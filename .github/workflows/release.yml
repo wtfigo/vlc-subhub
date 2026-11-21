@@ -1,0 +1,37 @@
+# Build the installer zip and publish a GitHub Release for every tag v*.
+# Use: git tag v0.7.0 && git push origin v0.7.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write     # needed to create the release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests must pass before a release
+        run: python -m unittest discover -s tests
+      - name: VERSION must match the tag
+        run: |
+          test "v$(head -n1 VERSION | tr -d '\r')" = "${GITHUB_REF_NAME}" || { echo "VERSION does not match tag"; exit 1; }
+      - name: Build the installer zip and its checksum
+        run: |
+          name="SubHub-${GITHUB_REF_NAME#v}"
+          git archive --format=zip --prefix="${name}/" -o "${name}.zip" HEAD
+          sha256sum "${name}.zip" > "${name}.zip.sha256"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="SubHub-${GITHUB_REF_NAME#v}"
+          gh release create "${GITHUB_REF_NAME}" "${name}.zip" "${name}.zip.sha256" \
+            --title "SubHub ${GITHUB_REF_NAME#v}" \
+            --notes "Unzip and double-click 'Install SubHub.cmd'. Check the zip with the .sha256 file."

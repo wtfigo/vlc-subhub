@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.6.1"
+local VERSION = "0.7.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -105,6 +105,23 @@ local STR = {
     sync_failed = "Sync failed: %s",
     update = "New version %s is ready%s. Run install.ps1 to update.",
     update_in = " in %s",
+    folder = "Whole folder", speed_a = "Speed 25 -> 23.976", speed_b = "Speed 23.976 -> 25",
+    style = "Readable subtitle style",
+    embedded_have = "This video already has a %s subtitle inside it: Subtitle menu > track %s.",
+    embedded_auto = "Auto: the video already has a %s subtitle inside it (track %s). Nothing downloaded.",
+    no_first_lang = "No %s subtitle. %s [%s] can be translated: choose it, then click Translate.",
+    quota = "  %s: %s downloads left today.",
+    batch_started = "Getting subtitles for every video in this folder, in the background. Click Refresh.",
+    batch_starting = "The folder job is starting... Click Refresh again in a few seconds.",
+    batch_running = "Folder: %s videos done... Click Refresh again later.",
+    batch_done = "Folder done: %s",
+    batch_failed = "Folder job failed: %s",
+    speed_done = "Speed fixed (%s fps -> %s fps) and saved.",
+    style_on = "Readable style is on. It applies from the next video you open.",
+    style_off = "Readable style is off. VLC's own style returns with the next video.",
+    osd_loaded = "Subtitle loaded: %s",
+    osd_translated = "Translation loaded",
+    osd_synced = "Subtitle synced to the audio",
   },
   he = {
     title = "כותרת:", season = "עונה:", episode = "פרק:", languages = "שפות:",
@@ -160,6 +177,23 @@ local STR = {
     sync_failed = "הסנכרון נכשל: %s",
     update = "גרסה חדשה %s מוכנה%s. הרץ את install.ps1 כדי לעדכן.",
     update_in = " ב-%s",
+    folder = "כל התיקייה", speed_a = "מהירות 25 -> 23.976", speed_b = "מהירות 23.976 -> 25",
+    style = "סגנון כתוביות קריא",
+    embedded_have = "בסרט כבר יש כתובית ב%s: תפריט Subtitle > רצועה %s.",
+    embedded_auto = "אוטומטי: בסרט כבר יש כתובית ב%s (רצועה %s). לא הורדתי.",
+    no_first_lang = "אין כתובית ב%s. אפשר לתרגם את %s [%s]: בחר אותה ולחץ על תרגום.",
+    quota = "  %s: נשארו %s הורדות היום.",
+    batch_started = "מוריד כתוביות לכל הסרטים בתיקייה, ברקע. לחץ על רענון.",
+    batch_starting = "עבודת התיקייה מתחילה... לחץ שוב על רענון בעוד כמה שניות.",
+    batch_running = "תיקייה: %s סרטים טופלו... לחץ שוב על רענון אחר כך.",
+    batch_done = "התיקייה הסתיימה: %s",
+    batch_failed = "עבודת התיקייה נכשלה: %s",
+    speed_done = "המהירות תוקנה (%s -> %s fps) ונשמרה.",
+    style_on = "הסגנון הקריא פעיל. הוא חל מהסרט הבא שתפתח.",
+    style_off = "הסגנון הקריא כבוי. הסגנון של VLC יחזור בסרט הבא.",
+    osd_loaded = "כתובית נטענה: %s",
+    osd_translated = "התרגום נטען",
+    osd_synced = "הכתובית סונכרנה לקול",
   },
 }
 
@@ -171,7 +205,8 @@ local w = {}
 local results = {}
 local req_counter = 0
 local ui = "en"
-local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1 }
+local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, style = false }
+local embedded = {}           -- subtitle tracks inside the open video: { n, lang, text }
 local pending_search = nil    -- request id of a search that runs in the background
 local pending_confirm = nil   -- { key, path, lang, t } waiting for the second Translate click
 local last_download = nil     -- { path, lang } of the last downloaded subtitle
@@ -213,6 +248,7 @@ local function queue_dir() return join(data_dir(), "queue") end
 local function script_path() return join(ext_dir(), "subhub.py") end
 local function status_file() return join(data_dir(), "translate_status.txt") end
 local function sync_file() return join(data_dir(), "sync_status.txt") end
+local function batch_file() return join(data_dir(), "batch_status.txt") end
 local function prefs_path() return join(data_dir(), "prefs.txt") end
 
 local function file_exists(path)
@@ -435,6 +471,20 @@ local function set_loaded(text)
   end
 end
 
+-- A short message on the video itself (VLC OSD). Not every VLC build allows it.
+local function osd(text)
+  if vlc.osd and vlc.osd.message and pcall then
+    pcall(vlc.osd.message, text, nil, "top-right", 3000000)
+  end
+end
+
+local function lang_word(code)
+  for _, t in ipairs(TARGETS) do
+    if t[2] == code and not t[4] then return label_of(t) end
+  end
+  return (code or "?"):upper()
+end
+
 local function current_uri()
   local item = vlc.input.item()
   if item then return item:uri() or "" end
@@ -492,22 +542,24 @@ local function load_prefs()
     if k == "langs" and LANG_SETS[n or 0] then prefs.langs = n
     elseif k == "target" and TARGETS[n or 0] then prefs.target = n
     elseif k == "ui" and UI_LANGS[n or 0] then prefs.ui = n
-    elseif k == "auto" or k == "hidehi" then prefs[k] = (v == "1") end
+    elseif k == "auto" or k == "hidehi" or k == "style" then prefs[k] = (v == "1") end
   end
   f:close()
 end
 
 local function save_prefs()
-  if not (w.langs and w.target and w.auto and w.hidehi and w.ui) then return end
+  if not (w.langs and w.target and w.auto and w.hidehi and w.ui and w.style) then return end
   prefs.langs = w.langs:get_value() or prefs.langs
   prefs.target = w.target:get_value() or prefs.target
   prefs.ui = w.ui:get_value() or prefs.ui
   prefs.auto = w.auto:get_checked() and true or false
   prefs.hidehi = w.hidehi:get_checked() and true or false
+  prefs.style = w.style:get_checked() and true or false
   local f = io.open(prefs_path(), "wb")
   if not f then return end
-  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\n", prefs.langs,
-                        prefs.target, prefs.ui, prefs.auto and 1 or 0, prefs.hidehi and 1 or 0))
+  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\nstyle=%d\n", prefs.langs,
+                        prefs.target, prefs.ui, prefs.auto and 1 or 0, prefs.hidehi and 1 or 0,
+                        prefs.style and 1 or 0))
   f:close()
 end
 
@@ -546,7 +598,10 @@ local function render_results()
   local shown = 0
   for n, r in ipairs(results) do
     if not (hide and r.hi) then
-      local parts = { r.site, r.lang:upper() }
+      local wanted = false
+      for _, l in ipairs(selected_langs()) do if l == r.lang then wanted = true end end
+      local parts = { r.site, r.lang == "xx" and "?" or r.lang:upper() }
+      if not wanted then parts[#parts + 1] = "TRANSLATE" end
       if r.exact then parts[#parts + 1] = "EXACT"
       elseif r.score >= 50 then parts[#parts + 1] = "BEST"
       elseif r.score <= -100 then parts[#parts + 1] = "OTHER EPISODE" end
@@ -564,9 +619,12 @@ end
 -- Read search records. Returns the path of an existing subtitle, or nil.
 local function apply_search(records, prefix)
   results = {}
+  embedded = {}
   local warnings, errmsg, counts, existing = {}, nil, {}, nil
   for _, f in ipairs(records) do
-    if f[1] == "R" then
+    if f[1] == "M" then
+      embedded[#embedded + 1] = { n = f[2], lang = f[3], text = (f[7] == "1") }
+    elseif f[1] == "R" then
       results[#results + 1] = {
         token = f[2], source = f[3], site = trim((f[3] or ""):gsub("%s*%b()", "")),
         lang = f[4] or "", release = f[5] or "", downloads = tonumber(f[6]) or 0,
@@ -592,6 +650,17 @@ local function apply_search(records, prefix)
   if #counts > 0 then text = text .. " - " .. table.concat(counts, ", ") end
   text = text .. "."
   if #warnings > 0 then text = text .. T("notes") .. table.concat(warnings, " | ") end
+  local first = selected_langs()[1]
+  local have_first, inside = false, nil
+  for _, r in ipairs(results) do if r.lang == first then have_first = true end end
+  for _, e in ipairs(embedded) do
+    if e.lang == first then inside = e break end
+  end
+  if inside then
+    text = T("embedded_have", lang_word(first), inside.n) .. "  " .. text
+  elseif not have_first and results[1] then
+    text = T("no_first_lang", lang_word(first), results[1].site, results[1].lang:upper()) .. "  " .. text
+  end
   set_status((prefix or "") .. text)
   if existing then
     set_loaded(T("loaded_existing", basename(existing)))
@@ -617,6 +686,7 @@ end
 
 -- Manual search: wait up to 4 seconds, then leave it running in the background.
 local function on_search()
+  if w.style and w.style:get_checked() ~= prefs.style then on_style_apply() end
   save_prefs()
   set_status(T("searching"))
   if ensure_helper() then
@@ -637,26 +707,36 @@ local function on_search()
   end
 end
 
+-- Returns path, extra text (frame-rate note, quota) or nil, error.
 local function download(r)
-  local records, err = call({ action = "download", token = r.token, media_uri = current_uri() }, 45)
+  local records, err = call({ action = "download", token = r.token, media_uri = current_uri() }, 120)
   if not records then return nil, err end
+  local path, extra = nil, ""
   for _, f in ipairs(records) do
-    if f[1] == "OK" then return f[2] end
-    if f[1] == "ERR" then return nil, f[2] end
+    if f[1] == "OK" then
+      path = f[2]
+      if f[3] and f[3] ~= "" then extra = extra .. "  (" .. f[3] .. ")" end
+    elseif f[1] == "Q" then
+      extra = extra .. T("quota", f[2] or "", f[3] or "?")
+    elseif f[1] == "ERR" then
+      return nil, f[2]
+    end
   end
+  if path then return path, extra end
   return nil, "Unknown answer from the helper"
 end
 
 local function download_and_load(r, prefix)
   prefix = prefix or ""
   set_status(prefix .. T("downloading", r.site))
-  local path, err = download(r)
-  if not path then set_status(prefix .. T("download_failed", tostring(err))) return nil end
+  local path, extra = download(r)
+  if not path then set_status(prefix .. T("download_failed", tostring(extra))) return nil end
   last_download = { path = path, lang = r.lang }
   current_sub = path
   load_subtitle(path)
-  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path))
+  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path) .. (extra or ""))
   set_loaded(T("loaded", r.site, r.lang:upper(), r.release))
+  osd(T("osd_loaded", r.site .. " [" .. r.lang:upper() .. "]"))
   return path
 end
 
@@ -672,7 +752,8 @@ local function best_result()
   local first = selected_langs()[1]
   local hide = w.hidehi:get_checked()
   for _, r in ipairs(results) do
-    if r.lang == first and not (hide and r.hi) and (r.exact or r.score >= 50) then return r end
+    if r.lang == first and r.source ~= "In the video" and not (hide and r.hi)
+       and (r.exact or r.score >= 50) then return r end
   end
   return nil
 end
@@ -686,6 +767,12 @@ local function run_auto()
   if existing then
     set_status(T("auto_exists", basename(existing)))
     return
+  end
+  for _, e in ipairs(embedded) do
+    if e.lang == selected_langs()[1] then
+      set_status(T("embedded_auto", lang_word(e.lang), e.n))
+      return
+    end
   end
   local r = best_result()
   if not r then
@@ -789,6 +876,7 @@ local function check_translation()
     os.remove(status_file())
     local note = (s[3] and s[3] ~= "") and ("  (" .. s[3] .. ")") or ""
     set_loaded(T("loaded_translation", basename(s[2])))
+    osd(T("osd_translated"))
     return T("tr_done", s[2]) .. note
   elseif s[1] == "ERROR" then
     os.remove(status_file())
@@ -892,12 +980,105 @@ local function check_sync()
     set_delay(0)
     load_subtitle(s[2])
     current_sub = s[2]
+    osd(T("osd_synced"))
     return T("sync_done", basename(s[2]))
   elseif s[1] == "ERROR" then
     os.remove(sync_file())
     return T("sync_failed", s[2] or "")
   end
   return nil
+end
+
+-- ---------------------------------------------------------- folder job ---
+
+local function on_folder()
+  save_prefs()
+  if current_uri():sub(1, 5) ~= "file:" then set_status(T("no_sub")) return end
+  local f = io.open(batch_file(), "wb")
+  if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
+  local req = { action = "batch", media_uri = current_uri(), languages = selected_langs() }
+  if ensure_helper() then
+    local id, err = submit(req)
+    if not id then set_status(err) return end
+  else
+    req.work_dir = data_dir()
+    req_counter = req_counter + 1
+    local rp = join(data_dir(), string.format("req_%d_%d.json", os.time(), req_counter))
+    local rf = io.open(rp, "wb")
+    if not rf then set_status("Cannot write the request file") return end
+    rf:write(json_obj(req))
+    rf:close()
+    launch_detached(script_path(), " --request " .. quote(rp))
+  end
+  set_status(T("batch_started"))
+end
+
+local function check_batch()
+  local f = io.open(batch_file(), "rb")
+  if not f then return nil end
+  local line = f:read("*l") or ""
+  f:close()
+  local s = split_tabs(line:gsub("\r$", ""))
+  if s[1] == "STARTING" then
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
+    return T("batch_starting")
+  elseif s[1] == "RUNNING" then
+    return T("batch_running", s[2] or "")
+  elseif s[1] == "DONE" then
+    os.remove(batch_file())
+    osd(T("batch_done", s[3] or ""))
+    return T("batch_done", s[3] or "")
+  elseif s[1] == "ERROR" then
+    os.remove(batch_file())
+    return T("batch_failed", s[2] or "")
+  end
+  return nil
+end
+
+-- ------------------------------------------------------- speed and style ---
+
+local function on_speed(from_fps, to_fps)
+  if not current_sub then set_status(T("no_sub")) return end
+  local records, err = call({ action = "scale", path = current_sub, from_fps = from_fps, to_fps = to_fps }, 15)
+  if not records then set_status(T("err", tostring(err))) return end
+  for _, f in ipairs(records) do
+    if f[1] == "ERR" then set_status(T("err", f[2] or "")) return end
+  end
+  load_subtitle(current_sub)
+  set_status(T("speed_done", from_fps, to_fps))
+end
+
+-- Readable style: bigger text, an outline and a dark box behind the text, in a
+-- font with good Hebrew letters. VLC applies it to the next video it opens.
+local STYLE = {
+  { "freetype-font", "Arial" },
+  { "freetype-rel-fontsize", 12 },
+  { "freetype-outline-thickness", 4 },
+  { "freetype-background-opacity", 160 },
+  { "freetype-background-color", 0 },
+}
+
+local function apply_style(on)
+  if not (vlc.config and vlc.config.set and pcall) then return false end
+  for _, kv in ipairs(STYLE) do
+    if on then
+      pcall(vlc.config.set, kv[1], kv[2])
+    end
+  end
+  if not on then
+    -- VLC's defaults
+    pcall(vlc.config.set, "freetype-rel-fontsize", 0)
+    pcall(vlc.config.set, "freetype-outline-thickness", 4)
+    pcall(vlc.config.set, "freetype-background-opacity", 0)
+  end
+  return true
+end
+
+local function on_style_apply()
+  local on = w.style:get_checked()
+  apply_style(on)
+  save_prefs()
+  set_status(on and T("style_on") or T("style_off"))
 end
 
 -- Refresh: show finished search results and load a finished translation.
@@ -917,6 +1098,12 @@ local function on_refresh()
   if tr then texts[#texts + 1] = tr end
   local sy = check_sync()
   if sy then texts[#texts + 1] = sy end
+  local bt = check_batch()
+  if bt then texts[#texts + 1] = bt end
+  if w.style and w.style:get_checked() ~= prefs.style then
+    on_style_apply()
+    texts[#texts + 1] = w.status:get_text()
+  end
   if #texts == 0 then texts[1] = T("nothing_pending") end
   set_status(table.concat(texts, "   "))
 end
@@ -981,6 +1168,10 @@ local function show_dialog()
   dlg:add_button(T("minus"), safe(function() on_shift(-0.5) end), 2, 19, 1, 1)
   dlg:add_button(T("plus"), safe(function() on_shift(0.5) end), 3, 19, 1, 1)
   dlg:add_button(T("savetiming"), safe(on_save_timing), 4, 19, 1, 1)
+  dlg:add_button(T("folder"), safe(on_folder), 1, 20, 1, 1)
+  dlg:add_button(T("speed_a"), safe(function() on_speed("25", "23.976") end), 2, 20, 1, 1)
+  dlg:add_button(T("speed_b"), safe(function() on_speed("23.976", "25") end), 3, 20, 1, 1)
+  w.style = dlg:add_check_box(T("style"), prefs.style, 4, 20, 1, 1)
   dlg:show()
   prefill()
 end
@@ -1018,6 +1209,7 @@ function activate()
     vlc.msg.warn("subhub: missing functions: " .. table.concat(missing, ", "))
     return
   end
+  if prefs.style then safe(function() apply_style(true) end)() end
   safe(ensure_helper)()     -- start the background helper once
   safe(run_auto)()
   safe(function()
@@ -1033,6 +1225,7 @@ end
 
 function deactivate()
   if dlg then
+    if w.style and w.style:get_checked() ~= prefs.style then safe(on_style_apply)() end
     safe(save_prefs)()
     if w.ui and w.ui:get_value() ~= nil then
       local chosen = (UI_LANGS[w.ui:get_value()] or UI_LANGS[1])[2]
