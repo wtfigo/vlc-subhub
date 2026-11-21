@@ -1,8 +1,8 @@
 --[[
  SubHub - subtitle search for VLC 3.x
- Searches OpenSubtitles, SubDL, Wizdom, Ktuvit and SubtitleCat,
- downloads a subtitle, loads it into the player, and can translate it
- in the background with the Claude API.
+ Searches OpenSubtitles, SubDL, Wizdom, Ktuvit, SubtitleCat and generic
+ sites, downloads a subtitle, loads it into the player, and can translate
+ it in the background with the Claude API.
 
  Install: run install.ps1 (Windows). It copies this file to
    %APPDATA%\vlc\lua\extensions\subhub.lua
@@ -11,30 +11,130 @@
 
  Use: VLC menu View > SubHub - subtitle search.
 
+ How it talks to Python: SubHub starts one background helper
+ (subhub.py --serve) when the window opens. Requests are JSON files in
+ subhub\data\queue, answers are <id>.out files. There is no new process
+ (and no console window) for each search, and no network port.
+
  SECURITY:
  - This file holds no secrets. API keys are read by the Python helper
-   from environment variables or from subhub\.env.
+   from services.json (encrypted with Windows DPAPI).
  - User text (title, IMDb id) goes into a JSON request file, never into
-   the command line. The command line has only fixed paths. This
+   a command line. The command line has only fixed paths. This
    prevents command injection.
 --]]
 
-local VERSION = "0.4.0"
+local VERSION = "0.5.0"
 
+-- { English label, languages, Hebrew label }
 local LANG_SETS = {
-  { "Hebrew + English", { "he", "en" } },
-  { "Hebrew",           { "he" } },
-  { "English",          { "en" } },
-  { "English + Hebrew", { "en", "he" } },
-  { "Arabic",           { "ar" } },
-  { "Russian",          { "ru" } },
-  { "French",           { "fr" } },
-  { "Spanish",          { "es" } },
+  { "Hebrew + English", { "he", "en" }, "עברית + אנגלית" },
+  { "Hebrew",           { "he" },       "עברית" },
+  { "English",          { "en" },       "אנגלית" },
+  { "English + Hebrew", { "en", "he" }, "אנגלית + עברית" },
+  { "Arabic",           { "ar" },       "ערבית" },
+  { "Russian",          { "ru" },       "רוסית" },
+  { "French",           { "fr" },       "צרפתית" },
+  { "Spanish",          { "es" },       "ספרדית" },
 }
 
+-- { English label, code, Hebrew label, dual }. New items go at the end:
+-- the saved choice is an index.
 local TARGETS = {
-  { "Hebrew", "he" }, { "English", "en" }, { "Arabic", "ar" }, { "Russian", "ru" },
-  { "French", "fr" }, { "Spanish", "es" }, { "German", "de" },
+  { "Hebrew", "he", "עברית" }, { "English", "en", "אנגלית" }, { "Arabic", "ar", "ערבית" },
+  { "Russian", "ru", "רוסית" }, { "French", "fr", "צרפתית" }, { "Spanish", "es", "ספרדית" },
+  { "German", "de", "גרמנית" },
+  { "Hebrew + original (dual)", "he", "עברית + מקור (כפול)", true },
+  { "English + original (dual)", "en", "אנגלית + מקור (כפול)", true },
+}
+
+local UI_LANGS = { { "English", "en", "English" }, { "Hebrew", "he", "עברית" } }
+
+local STR = {
+  en = {
+    title = "Title:", season = "Season:", episode = "Episode:", languages = "Languages:",
+    imdb = "IMDb id (optional):", search = "Search", download = "Download + load",
+    translate = "Translate to >>", hidehi = "Hide HI (hearing impaired) subtitles",
+    auto = "Auto: search + load the best match when a video opens", refresh = "Refresh",
+    settings = "Settings...", close = "Close", ui = "Interface:",
+    ready = "Ready. Check the title and click Search.",
+    loaded_none = "Loaded: no subtitle from SubHub yet.",
+    loaded = "Loaded: %s [%s] %s",
+    loaded_existing = "Subtitle next to the video: %s",
+    loaded_translation = "Loaded: translation (%s)",
+    searching = "Searching all sources...",
+    searching_bg = "Still searching in the background. Click Refresh in a few seconds.",
+    nothing_pending = "Nothing is running.",
+    select_first = "Select a result first.",
+    downloading = "Downloading from %s...",
+    download_failed = "Download failed: %s",
+    saved = "Loaded %s [%s] %s  -> saved as %s",
+    results = "%d results", hi_hidden = " (%d HI hidden)", no_results = "No results",
+    notes = "  Notes: ",
+    auto_exists = "Auto: a subtitle already exists, nothing downloaded (%s).",
+    auto_none = "Auto: no EXACT or BEST match in %s. Choose a result from the list.",
+    auto_prefix = "Auto: ",
+    translate_select = "Select a result (or download one first), choose a language, then click Translate.",
+    already_lang = "This subtitle is already in %s. Choose another language.",
+    estimate = "About %d lines, about $%s with %s. Click Translate again to start.",
+    estimate_noprice = "About %d lines (%s, no price known). Click Translate again to start.",
+    cached = "This translation is in the cache (free). ",
+    translating = "Translating to %s in the background (about 1 minute). Click Refresh to load it.",
+    tr_starting = "The translation is starting... Click Refresh again in a few seconds.",
+    tr_nostart = "The translation helper did not start. Check Python and subhub\\data\\subhub.log.",
+    tr_running = "Translating... %s  Click Refresh again later.",
+    tr_done = "Translation loaded: %s",
+    tr_failed = "Translation failed: %s",
+    tr_unclear = "The translation status is not clear. Try again.",
+    settings_open = "The Settings window opens in a few seconds. Save there, then search again.",
+    no_settings = "subhub_settings.py was not found. Run install.ps1 again.",
+    no_helper = "The helper did not answer in time. Try again.",
+    ui_next = "The interface language changes the next time you open SubHub.",
+    blocked = "This VLC build blocks: %s. SubHub cannot run the helper.",
+    err = "Error: %s",
+  },
+  he = {
+    title = "כותרת:", season = "עונה:", episode = "פרק:", languages = "שפות:",
+    imdb = "IMDb (לא חובה):", search = "חיפוש", download = "הורדה וטעינה",
+    translate = "תרגום ל- >>", hidehi = "הסתר כתוביות לכבדי שמיעה (HI)",
+    auto = "אוטומטי: חיפוש וטעינה של ההתאמה הטובה כשנפתח סרט", refresh = "רענון",
+    settings = "הגדרות...", close = "סגירה", ui = "שפת ממשק:",
+    ready = "מוכן. בדוק את הכותרת ולחץ על חיפוש.",
+    loaded_none = "נטען: עדיין אין כתובית מ-SubHub.",
+    loaded = "נטען: %s [%s] %s",
+    loaded_existing = "כתובית ליד הסרט: %s",
+    loaded_translation = "נטען: תרגום (%s)",
+    searching = "מחפש בכל המקורות...",
+    searching_bg = "החיפוש עדיין רץ ברקע. לחץ על רענון בעוד כמה שניות.",
+    nothing_pending = "שום דבר לא רץ כרגע.",
+    select_first = "בחר קודם תוצאה.",
+    downloading = "מוריד מ-%s...",
+    download_failed = "ההורדה נכשלה: %s",
+    saved = "נטען %s [%s] %s  <- נשמר בשם %s",
+    results = "%d תוצאות", hi_hidden = " (%d HI מוסתרות)", no_results = "אין תוצאות",
+    notes = "  הערות: ",
+    auto_exists = "אוטומטי: כבר יש כתובית, לא הורדתי (%s).",
+    auto_none = "אוטומטי: אין התאמה EXACT או BEST ב-%s. בחר תוצאה מהרשימה.",
+    auto_prefix = "אוטומטי: ",
+    translate_select = "בחר תוצאה (או הורד קודם), בחר שפה ולחץ על תרגום.",
+    already_lang = "הכתובית כבר ב%s. בחר שפה אחרת.",
+    estimate = "בערך %d שורות, בערך $%s עם %s. לחץ שוב על תרגום כדי להתחיל.",
+    estimate_noprice = "בערך %d שורות (%s, אין מחיר ידוע). לחץ שוב על תרגום כדי להתחיל.",
+    cached = "התרגום הזה שמור במטמון (בחינם). ",
+    translating = "מתרגם ל%s ברקע (כדקה). לחץ על רענון כדי לטעון.",
+    tr_starting = "התרגום מתחיל... לחץ שוב על רענון בעוד כמה שניות.",
+    tr_nostart = "עוזר התרגום לא עלה. בדוק את Python ואת subhub\\data\\subhub.log.",
+    tr_running = "מתרגם... %s  לחץ שוב על רענון אחר כך.",
+    tr_done = "התרגום נטען: %s",
+    tr_failed = "התרגום נכשל: %s",
+    tr_unclear = "מצב התרגום לא ברור. נסה שוב.",
+    settings_open = "חלון ההגדרות נפתח בעוד כמה שניות. שמור שם וחפש שוב.",
+    no_settings = "הקובץ subhub_settings.py לא נמצא. הרץ שוב את install.ps1.",
+    no_helper = "העוזר לא ענה בזמן. נסה שוב.",
+    ui_next = "שפת הממשק תשתנה בפעם הבאה שתפתח את SubHub.",
+    blocked = "גרסת VLC הזו חוסמת: %s. SubHub לא יכול להפעיל את העוזר.",
+    err = "שגיאה: %s",
+  },
 }
 
 local VIDEO_EXTS = { mkv = true, mp4 = true, avi = true, mov = true, wmv = true,
@@ -44,13 +144,29 @@ local dlg = nil
 local w = {}
 local results = {}
 local req_counter = 0
-
--- ---------------------------------------------------------------- paths ---
+local ui = "en"
+local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1 }
+local pending_search = nil    -- request id of a search that runs in the background
+local pending_confirm = nil   -- { key, path, lang, t } waiting for the second Translate click
+local last_download = nil     -- { path, lang } of the last downloaded subtitle
+local last_auto_uri = nil
 
 -- VLC 3.0.24 scans extensions in a restricted Lua environment: globals
 -- such as pcall and package are missing at scan time. An error at the top
--- level hides the extension, so the top level only defines functions.
--- Windows is detected at run time from the VLC user data path.
+-- level hides the extension, so the top level only defines tables and functions.
+
+local function T(key, ...)
+  local s = (STR[ui] and STR[ui][key]) or STR.en[key] or key
+  if select("#", ...) > 0 then return string.format(s, ...) end
+  return s
+end
+
+local function label_of(item)
+  return (ui == "he" and item[3]) or item[1]
+end
+
+-- ---------------------------------------------------------------- paths ---
+
 local _is_win = nil
 local function is_win()
   if _is_win == nil then
@@ -64,17 +180,12 @@ local function join(...)
   return table.concat({ ... }, is_win() and "\\" or "/")
 end
 
-local function ext_dir()
-  return join(vlc.config.userdatadir(), "lua", "extensions", "subhub")
-end
-
-local function data_dir()
-  return join(ext_dir(), "data")
-end
-
-local function script_path()
-  return join(ext_dir(), "subhub.py")
-end
+local function ext_dir() return join(vlc.config.userdatadir(), "lua", "extensions", "subhub") end
+local function data_dir() return join(ext_dir(), "data") end
+local function queue_dir() return join(data_dir(), "queue") end
+local function script_path() return join(ext_dir(), "subhub.py") end
+local function status_file() return join(data_dir(), "translate_status.txt") end
+local function prefs_path() return join(data_dir(), "prefs.txt") end
 
 local function file_exists(path)
   local f = io.open(path, "rb")
@@ -84,6 +195,10 @@ end
 
 local function trim(s)
   return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function basename(path)
+  return (path or ""):match("[^\\/]+$") or path or ""
 end
 
 -- The installer writes the full python.exe path to python_path.txt.
@@ -109,11 +224,20 @@ end
 
 local function ensure_dirs()
   if vlc.io and vlc.io.mkdir then
-    vlc.io.mkdir(data_dir(), "0700")  -- returns an error code if it exists
+    vlc.io.mkdir(data_dir(), "0700")    -- returns an error code if it exists
+    vlc.io.mkdir(queue_dir(), "0700")
   end
 end
 
--- ------------------------------------------------------- request / run ---
+local function sleep_ms(ms)
+  if vlc.misc and vlc.misc.mwait and vlc.misc.mdate then
+    vlc.misc.mwait(vlc.misc.mdate() + ms * 1000)
+    return true
+  end
+  return false
+end
+
+-- ------------------------------------------------------------ JSON/text ---
 
 local function json_str(s)
   s = tostring(s or "")
@@ -140,21 +264,6 @@ local function json_obj(tbl)
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
-local function write_request(tbl)
-  tbl.work_dir = data_dir()
-  req_counter = req_counter + 1
-  local stamp = (os and os.time) and os.time() or 0
-  local name = string.format("req_%d_%d.json", stamp, req_counter)
-  local path = join(data_dir(), name)
-  local f, err = io.open(path, "wb")
-  if not f then
-    return nil, "Cannot write the request file (" .. tostring(err) .. "). Run install.ps1 again."
-  end
-  f:write(json_obj(tbl))
-  f:close()
-  return path
-end
-
 local function split_lines(text)
   local lines = {}
   for line in (text or ""):gmatch("[^\n]+") do
@@ -169,32 +278,15 @@ local function split_tabs(line)
   return out
 end
 
--- Run the helper and wait. Returns a list of tab-separated records.
-local function run_sync(req_path)
-  if not file_exists(script_path()) then
-    return nil, "subhub.py was not found. Run install.ps1 again."
-  end
-  local cmd = quote(python_cmd()) .. " " .. quote(script_path()) .. " --request " .. quote(req_path)
-  if is_win() then
-    cmd = '"' .. cmd .. ' 2>NUL"'   -- extra quotes: cmd.exe removes the outer pair
-  else
-    cmd = cmd .. " 2>/dev/null"
-  end
-  local p = io.popen(cmd, "r")
-  if not p then return nil, "Cannot start Python" end
-  local out = p:read("*a")
-  p:close()
+local function to_records(text)
   local records = {}
-  for _, line in ipairs(split_lines(out)) do
-    records[#records + 1] = split_tabs(line)
-  end
-  if #records == 0 then
-    return nil, "Python gave no answer. Check that Python 3 is installed (see README)."
-  end
+  for _, line in ipairs(split_lines(text)) do records[#records + 1] = split_tabs(line) end
   return records
 end
 
--- Start a Python script without waiting (translation job, Settings window).
+-- ------------------------------------------------- launching Python ---
+
+-- Start a Python script without waiting.
 local function launch_detached(script, extra)
   local py = python_cmd()
   local args = quote(script) .. (extra or "")
@@ -207,8 +299,96 @@ local function launch_detached(script, extra)
   end
 end
 
-local function run_background(req_path)
-  launch_detached(script_path(), " --request " .. quote(req_path))
+-- Old way (fallback): one process per request, with a console window.
+local function run_popen(tbl)
+  tbl.work_dir = data_dir()
+  req_counter = req_counter + 1
+  local path = join(data_dir(), string.format("req_%d_%d.json", os.time(), req_counter))
+  local f, err = io.open(path, "wb")
+  if not f then return nil, "Cannot write the request file (" .. tostring(err) .. ")" end
+  f:write(json_obj(tbl))
+  f:close()
+  local cmd = quote(python_cmd()) .. " " .. quote(script_path()) .. " --request " .. quote(path)
+  if is_win() then cmd = '"' .. cmd .. ' 2>NUL"' else cmd = cmd .. " 2>/dev/null" end
+  local p = io.popen(cmd, "r")
+  if not p then return nil, "Cannot start Python" end
+  local out = p:read("*a")
+  p:close()
+  local records = to_records(out)
+  if #records == 0 then return nil, "Python gave no answer. Check that Python 3 is installed." end
+  return records
+end
+
+-- The background helper writes data\helper.alive every 0.2 s.
+local function helper_alive()
+  local f = io.open(join(data_dir(), "helper.alive"), "rb")
+  if not f then return false end
+  local line = f:read("*l") or ""
+  f:close()
+  local ts = tonumber(line:match("\t(%d+)")) or 0
+  return os.difftime(os.time(), ts) < 10
+end
+
+local helper_failed = false
+
+local function ensure_helper()
+  if helper_alive() then return true end
+  if helper_failed or not file_exists(script_path()) then return false end
+  if not sleep_ms(1) then return false end      -- no way to wait: use run_popen
+  launch_detached(script_path(), " --serve")
+  for _ = 1, 60 do                             -- up to 6 seconds
+    sleep_ms(100)
+    if helper_alive() then return true end
+  end
+  helper_failed = true
+  return false
+end
+
+local function submit(tbl)
+  tbl.work_dir = data_dir()
+  req_counter = req_counter + 1
+  local id = string.format("r%d_%d", os.time(), req_counter)
+  local tmp = join(queue_dir(), id .. ".tmp")
+  local f, err = io.open(tmp, "wb")
+  if not f then return nil, "Cannot write the request file (" .. tostring(err) .. ")" end
+  f:write(json_obj(tbl))
+  f:close()
+  if not os.rename(tmp, join(queue_dir(), id .. ".json")) then
+    return nil, "Cannot queue the request"
+  end
+  return id
+end
+
+local function poll(id)
+  local path = join(queue_dir(), id .. ".out")
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local text = f:read("*a")
+  f:close()
+  os.remove(path)
+  return to_records(text)
+end
+
+local function wait_for(id, seconds)
+  local loops = math.floor(seconds * 1000 / 150)
+  for _ = 1, loops do
+    local r = poll(id)
+    if r then return r end
+    sleep_ms(150)
+  end
+  return nil
+end
+
+-- Run a request and wait for the answer.
+local function call(tbl, seconds)
+  if ensure_helper() then
+    local id, err = submit(tbl)
+    if not id then return nil, err end
+    local r = wait_for(id, seconds)
+    if r then return r end
+    return nil, T("no_helper")
+  end
+  return run_popen(tbl)
 end
 
 -- ------------------------------------------------------------------- UI ---
@@ -216,6 +396,13 @@ end
 local function set_status(text)
   if w.status then
     w.status:set_text(text)
+    dlg:update()
+  end
+end
+
+local function set_loaded(text)
+  if w.loaded then
+    w.loaded:set_text(text)
     dlg:update()
   end
 end
@@ -251,15 +438,8 @@ local function prefill()
   w.season:set_text(season)
   w.episode:set_text(episode)
   w.imdb:set_text("")
+  set_loaded(T("loaded_none"))
   dlg:update()
-end
-
-local function selected_result()
-  local sel = w.list:get_selection()
-  for id, _ in pairs(sel or {}) do
-    return results[id]
-  end
-  return nil
 end
 
 local function load_subtitle(path)
@@ -273,59 +453,41 @@ local function load_subtitle(path)
   return true
 end
 
-local function download(r)
-  local req, err = write_request({ action = "download", token = r.token, media_uri = current_uri() })
-  if not req then return nil, err end
-  local records, rerr = run_sync(req)
-  if not records then return nil, rerr end
-  for _, f in ipairs(records) do
-    if f[1] == "OK" then return f[2] end
-    if f[1] == "ERR" then return nil, f[2] end
-  end
-  return nil, "Unknown answer from the helper"
-end
-
--- ------------------------------------------------------------- actions ---
-
 -- ---------------------------------------------------------------- prefs ---
--- Remembered choices, in data\prefs.txt (no secrets).
-
-local prefs = { langs = 1, target = 1, auto = false, hidehi = false }
-
-local function prefs_path()
-  return join(data_dir(), "prefs.txt")
-end
 
 local function load_prefs()
   local f = io.open(prefs_path(), "rb")
   if not f then return end
   for line in f:lines() do
     local k, v = line:match("^(%a+)=(%w+)")
-    if k == "langs" and LANG_SETS[tonumber(v) or 0] then prefs.langs = tonumber(v)
-    elseif k == "target" and TARGETS[tonumber(v) or 0] then prefs.target = tonumber(v)
+    local n = tonumber(v or "")
+    if k == "langs" and LANG_SETS[n or 0] then prefs.langs = n
+    elseif k == "target" and TARGETS[n or 0] then prefs.target = n
+    elseif k == "ui" and UI_LANGS[n or 0] then prefs.ui = n
     elseif k == "auto" or k == "hidehi" then prefs[k] = (v == "1") end
   end
   f:close()
 end
 
 local function save_prefs()
-  if not (w.langs and w.target and w.auto and w.hidehi) then return end
+  if not (w.langs and w.target and w.auto and w.hidehi and w.ui) then return end
   prefs.langs = w.langs:get_value() or prefs.langs
   prefs.target = w.target:get_value() or prefs.target
+  prefs.ui = w.ui:get_value() or prefs.ui
   prefs.auto = w.auto:get_checked() and true or false
   prefs.hidehi = w.hidehi:get_checked() and true or false
   local f = io.open(prefs_path(), "wb")
   if not f then return end
-  f:write(string.format("langs=%d\ntarget=%d\nauto=%d\nhidehi=%d\n", prefs.langs, prefs.target,
-                        prefs.auto and 1 or 0, prefs.hidehi and 1 or 0))
+  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\n", prefs.langs,
+                        prefs.target, prefs.ui, prefs.auto and 1 or 0, prefs.hidehi and 1 or 0))
   f:close()
 end
 
--- Add the saved item first: a VLC dropdown selects its first item.
+-- A VLC dropdown selects its first item: add the saved item first.
 local function fill_dropdown(dd, items, first)
-  if items[first] then dd:add_value(items[first][1], first) end
+  if items[first] then dd:add_value(label_of(items[first]), first) end
   for i, v in ipairs(items) do
-    if i ~= first then dd:add_value(v[1], i) end
+    if i ~= first then dd:add_value(label_of(v), i) end
   end
 end
 
@@ -333,6 +495,14 @@ end
 
 local function selected_langs()
   return (LANG_SETS[w.langs:get_value()] or LANG_SETS[1])[2]
+end
+
+local function selected_result()
+  local sel = w.list:get_selection()
+  for id, _ in pairs(sel or {}) do
+    return results[id]
+  end
+  return nil
 end
 
 local function fmt_count(n)
@@ -363,18 +533,9 @@ local function render_results()
   return shown
 end
 
--- Run a search. Returns the path of an existing subtitle for this video, or nil.
-local function do_search(prefix)
-  prefix = prefix or ""
-  set_status(prefix .. "Searching all sources... VLC does not respond until the search ends.")
-  local req, err = write_request({
-    action = "search", title = trim(w.title:get_text()), season = trim(w.season:get_text()),
-    episode = trim(w.episode:get_text()), imdb = trim(w.imdb:get_text()), languages = selected_langs(),
-    media_uri = current_uri() })
-  if not req then set_status(err) return nil end
-  local records, rerr = run_sync(req)
+-- Read search records. Returns the path of an existing subtitle, or nil.
+local function apply_search(records, prefix)
   results = {}
-  if not records then w.list:clear() set_status(rerr) return nil end
   local warnings, errmsg, counts, existing = {}, nil, {}, nil
   for _, f in ipairs(records) do
     if f[1] == "R" then
@@ -395,45 +556,85 @@ local function do_search(prefix)
   local shown = render_results()
   local text
   if #results > 0 then
-    text = string.format("%d results", #results)
-    if shown < #results then text = text .. string.format(" (%d HI hidden)", #results - shown) end
+    text = T("results", #results)
+    if shown < #results then text = text .. T("hi_hidden", #results - shown) end
   else
-    text = errmsg or "No results"
+    text = errmsg or T("no_results")
   end
   if #counts > 0 then text = text .. " - " .. table.concat(counts, ", ") end
   text = text .. "."
-  if #warnings > 0 then text = text .. "  Notes: " .. table.concat(warnings, " | ") end
-  set_status(prefix .. text)
+  if #warnings > 0 then text = text .. T("notes") .. table.concat(warnings, " | ") end
+  set_status((prefix or "") .. text)
+  if existing then set_loaded(T("loaded_existing", basename(existing))) end
   return existing
 end
 
-local function on_search()
-  save_prefs()
-  do_search()
+local function search_request()
+  return {
+    action = "search", title = trim(w.title:get_text()), season = trim(w.season:get_text()),
+    episode = trim(w.episode:get_text()), imdb = trim(w.imdb:get_text()),
+    languages = selected_langs(), media_uri = current_uri() }
 end
 
-local last_download = nil   -- { path = ..., lang = ... } of the last downloaded subtitle
+-- Blocking search (auto mode). Returns the existing subtitle path, or nil.
+local function search_now(prefix)
+  set_status((prefix or "") .. T("searching"))
+  local records, err = call(search_request(), 60)
+  if not records then w.list:clear() set_status(err) return nil end
+  return apply_search(records, prefix)
+end
+
+-- Manual search: wait up to 4 seconds, then leave it running in the background.
+local function on_search()
+  save_prefs()
+  set_status(T("searching"))
+  if ensure_helper() then
+    local id, err = submit(search_request())
+    if not id then set_status(err) return end
+    local records = wait_for(id, 4)
+    if records then
+      pending_search = nil
+      apply_search(records)
+    else
+      pending_search = id
+      set_status(T("searching_bg"))
+    end
+  else
+    local records, err = run_popen(search_request())
+    if not records then w.list:clear() set_status(err) return end
+    apply_search(records)
+  end
+end
+
+local function download(r)
+  local records, err = call({ action = "download", token = r.token, media_uri = current_uri() }, 45)
+  if not records then return nil, err end
+  for _, f in ipairs(records) do
+    if f[1] == "OK" then return f[2] end
+    if f[1] == "ERR" then return nil, f[2] end
+  end
+  return nil, "Unknown answer from the helper"
+end
 
 local function download_and_load(r, prefix)
   prefix = prefix or ""
-  set_status(prefix .. "Downloading from " .. r.site .. "...")
+  set_status(prefix .. T("downloading", r.site))
   local path, err = download(r)
-  if not path then set_status(prefix .. "Download failed: " .. tostring(err)) return nil end
+  if not path then set_status(prefix .. T("download_failed", tostring(err))) return nil end
   last_download = { path = path, lang = r.lang }
   load_subtitle(path)
-  set_status(prefix .. "Loaded " .. r.site .. " [" .. r.lang:upper() .. "] " .. r.release ..
-             "  -> saved as " .. path)
+  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path))
+  set_loaded(T("loaded", r.site, r.lang:upper(), r.release))
   return path
 end
 
 local function on_download()
   local r = selected_result()
-  if not r then set_status("Select a result first.") return end
+  if not r then set_status(T("select_first")) return end
   download_and_load(r)
 end
 
--- Auto mode: search, then download the best match in the first language.
-local last_auto_uri = nil
+-- ------------------------------------------------------------ auto mode ---
 
 local function best_result()
   local first = selected_langs()[1]
@@ -449,104 +650,144 @@ local function run_auto()
   local uri = current_uri()
   if uri == "" or uri == last_auto_uri then return end
   last_auto_uri = uri
-  local existing = do_search("Auto: ")
+  local existing = search_now(T("auto_prefix"))
   if existing then
-    set_status("Auto: a subtitle already exists, nothing downloaded (" .. existing .. ").")
+    set_status(T("auto_exists", basename(existing)))
     return
   end
   local r = best_result()
   if not r then
-    set_status("Auto: no EXACT or BEST match in " .. selected_langs()[1]:upper() ..
-               ". Choose a result from the list.")
+    set_status(T("auto_none", selected_langs()[1]:upper()))
     return
   end
-  download_and_load(r, "Auto: ")
+  download_and_load(r, T("auto_prefix"))
 end
 
-local function status_file()
-  return join(data_dir(), "translate_status.txt")
-end
+-- ---------------------------------------------------------- translation ---
 
 local function start_translation(path, target)
   -- Lua writes STARTING first. Python replaces it with RUNNING / DONE / ERROR.
-  -- If it stays STARTING, Python did not start (see on_check).
   local f = io.open(status_file(), "wb")
   if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
-  local req, rerr = write_request({ action = "translate", path = path, target = target[2],
-                                   media_uri = current_uri() })
-  if not req then set_status(rerr) return end
-  run_background(req)
-  set_status("Translating to " .. target[1] .. " in the background (about 1 minute). " ..
-             "Then click 'Load translation'.")
+  local req = { action = "translate", path = path, target = target[2],
+                dual = target[4] and "1" or "0", media_uri = current_uri() }
+  if ensure_helper() then
+    local id, err = submit(req)
+    if not id then set_status(err) return end
+  else
+    req.work_dir = data_dir()
+    req_counter = req_counter + 1
+    local rp = join(data_dir(), string.format("req_%d_%d.json", os.time(), req_counter))
+    local rf = io.open(rp, "wb")
+    if not rf then set_status("Cannot write the request file") return end
+    rf:write(json_obj(req))
+    rf:close()
+    launch_detached(script_path(), " --request " .. quote(rp))
+  end
+  pending_confirm = nil
+  set_status(T("translating", label_of(target)))
 end
 
--- Translate the selected result. With no selection, translate the last
--- downloaded subtitle (the one that is already loaded).
+-- First click: estimate the cost. Second click (same subtitle and language): start.
+-- With no selection, translate the last downloaded subtitle.
 local function on_translate()
   save_prefs()
-  local t = TARGETS[w.target:get_value()] or TARGETS[1]
+  local t_id = w.target:get_value()
+  local t = TARGETS[t_id] or TARGETS[1]
   local r = selected_result()
+  local key = (r and r.token or (last_download and last_download.path) or "") .. "|" .. tostring(t_id)
+  if pending_confirm and pending_confirm.key == key and os.difftime(os.time(), pending_confirm.t) < 120 then
+    start_translation(pending_confirm.path, t)
+    return
+  end
   local path, lang
   if r then
-    set_status("Downloading from " .. r.site .. "...")
-    local err
-    path, err = download(r)
-    if not path then set_status("Download failed: " .. tostring(err)) return end
+    path = download_and_load(r)
+    if not path then return end
     lang = r.lang
-    last_download = { path = path, lang = lang }
-    load_subtitle(path)
   elseif last_download then
     path, lang = last_download.path, last_download.lang
   else
-    set_status("Select a result in the list (or download one first), choose a language, then click 'Translate'.")
+    set_status(T("translate_select"))
     return
   end
-  if lang == t[2] then
-    set_status("This subtitle is already in " .. t[1] .. ". Choose another language.")
+  if lang == t[2] and not t[4] then
+    set_status(T("already_lang", label_of(t)))
     return
   end
-  start_translation(path, t)
+  local records, err = call({ action = "estimate", path = path, target = t[2] }, 15)
+  if not records then set_status(err) return end
+  for _, f in ipairs(records) do
+    if f[1] == "ERR" then set_status(T("tr_failed", f[2] or "")) return end
+    if f[1] == "EST" then
+      if f[5] == "1" then
+        set_status(T("cached"))
+        start_translation(path, t)
+        return
+      end
+      pending_confirm = { key = key, path = path, t = os.time() }
+      local usd = tonumber(f[4] or "")
+      if usd then
+        local shown = usd < 0.01 and "0.01-" or string.format("%.2f", usd)
+        set_status(T("estimate", tonumber(f[2]) or 0, shown, f[6] or ""))
+      else
+        set_status(T("estimate_noprice", tonumber(f[2]) or 0, f[6] or ""))
+      end
+      return
+    end
+  end
+  set_status(T("tr_unclear"))
 end
 
-local function on_check()
+-- Returns a status text, or nil when no translation job exists.
+local function check_translation()
   local f = io.open(status_file(), "rb")
-  if not f then
-    set_status("No translation was started. Choose a language and click 'Translate' first.")
-    return
-  end
+  if not f then return nil end
   local line = f:read("*l") or ""
   f:close()
   local s = split_tabs(line:gsub("\r$", ""))
   if s[1] == "STARTING" then
-    local age = os.time() - (tonumber(s[2]) or os.time())
-    if age > 30 then
-      set_status("The translation helper did not start. Check Python and subhub\\data\\subhub.log.")
-    else
-      set_status("The translation is starting... Click again in a few seconds.")
-    end
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
+    return T("tr_starting")
   elseif s[1] == "RUNNING" then
-    set_status("Translating... " .. (s[2] or "") .. "  Click again later.")
+    return T("tr_running", s[2] or "")
   elseif s[1] == "DONE" then
     load_subtitle(s[2])
     os.remove(status_file())
-    local note = (s[3] and s[3] ~= "") and ("  Note: " .. s[3]) or ""
-    set_status("Translation loaded: " .. s[2] .. note)
+    local note = (s[3] and s[3] ~= "") and ("  (" .. s[3] .. ")") or ""
+    set_loaded(T("loaded_translation", basename(s[2])))
+    return T("tr_done", s[2]) .. note
   elseif s[1] == "ERROR" then
     os.remove(status_file())
-    set_status("Translation failed: " .. (s[2] or "unknown error"))
-  else
-    set_status("The translation status is not clear. Try again.")
+    return T("tr_failed", s[2] or "")
   end
+  return T("tr_unclear")
+end
+
+-- Refresh: show finished search results and load a finished translation.
+local function on_refresh()
+  local texts = {}
+  if pending_search then
+    local records = poll(pending_search)
+    if records then
+      pending_search = nil
+      apply_search(records)
+      texts[#texts + 1] = w.status:get_text()
+    else
+      texts[#texts + 1] = T("searching_bg")
+    end
+  end
+  local tr = check_translation()
+  if tr then texts[#texts + 1] = tr end
+  if #texts == 0 then texts[1] = T("nothing_pending") end
+  set_status(table.concat(texts, "   "))
 end
 
 local function on_settings()
   local settings = join(ext_dir(), "subhub_settings.py")
-  if not file_exists(settings) then
-    set_status("subhub_settings.py was not found. Run install.ps1 again.")
-    return
-  end
+  if not file_exists(settings) then set_status(T("no_settings")) return end
   launch_detached(settings, "")
-  set_status("The Settings window opens in a few seconds. Save there, then search again.")
+  set_status(T("settings_open"))
 end
 
 local function on_close()
@@ -559,7 +800,7 @@ local function safe(fn)
     if pcall then
       local ok, err = pcall(fn)
       if not ok then
-        set_status("Error: " .. tostring(err))
+        set_status(T("err", tostring(err)))
         vlc.msg.err("subhub: " .. tostring(err))
       end
     else
@@ -570,30 +811,34 @@ end
 
 local function show_dialog()
   load_prefs()
+  ui = (UI_LANGS[prefs.ui] or UI_LANGS[1])[2]
   dlg = vlc.dialog("SubHub " .. VERSION .. " - subtitle search")
-  dlg:add_label("Title:", 1, 1, 1, 1)
+  dlg:add_label(T("title"), 1, 1, 1, 1)
   w.title = dlg:add_text_input("", 2, 1, 3, 1)
-  dlg:add_label("Season:", 1, 2, 1, 1)
+  dlg:add_label(T("season"), 1, 2, 1, 1)
   w.season = dlg:add_text_input("", 2, 2, 1, 1)
-  dlg:add_label("Episode:", 3, 2, 1, 1)
+  dlg:add_label(T("episode"), 3, 2, 1, 1)
   w.episode = dlg:add_text_input("", 4, 2, 1, 1)
-  dlg:add_label("Languages:", 1, 3, 1, 1)
+  dlg:add_label(T("languages"), 1, 3, 1, 1)
   w.langs = dlg:add_dropdown(2, 3, 1, 1)
   fill_dropdown(w.langs, LANG_SETS, prefs.langs)
-  dlg:add_label("IMDb id (optional):", 3, 3, 1, 1)
+  dlg:add_label(T("imdb"), 3, 3, 1, 1)
   w.imdb = dlg:add_text_input("", 4, 3, 1, 1)
-  dlg:add_button("Search", safe(on_search), 1, 4, 1, 1)
-  dlg:add_button("Download + load", safe(on_download), 2, 4, 1, 1)
-  dlg:add_button("Translate to >>", safe(on_translate), 3, 4, 1, 1)
+  dlg:add_button(T("search"), safe(on_search), 1, 4, 1, 1)
+  dlg:add_button(T("download"), safe(on_download), 2, 4, 1, 1)
+  dlg:add_button(T("translate"), safe(on_translate), 3, 4, 1, 1)
   w.target = dlg:add_dropdown(4, 4, 1, 1)
   fill_dropdown(w.target, TARGETS, prefs.target)
   w.list = dlg:add_list(1, 5, 4, 10)
-  w.hidehi = dlg:add_check_box("Hide HI (hearing impaired) subtitles", prefs.hidehi, 1, 15, 2, 1)
-  w.auto = dlg:add_check_box("Auto: search + load the best match when a video opens", prefs.auto, 3, 15, 2, 1)
-  w.status = dlg:add_label("Ready. Check the title and click Search.", 1, 16, 4, 1)
-  dlg:add_button("Load translation", safe(on_check), 1, 17, 1, 1)
-  dlg:add_button("Settings...", safe(on_settings), 2, 17, 1, 1)
-  dlg:add_button("Close", on_close, 4, 17, 1, 1)
+  w.hidehi = dlg:add_check_box(T("hidehi"), prefs.hidehi, 1, 15, 2, 1)
+  w.auto = dlg:add_check_box(T("auto"), prefs.auto, 3, 15, 2, 1)
+  w.loaded = dlg:add_label(T("loaded_none"), 1, 16, 4, 1)
+  w.status = dlg:add_label(T("ready"), 1, 17, 4, 1)
+  dlg:add_button(T("refresh"), safe(on_refresh), 1, 18, 1, 1)
+  dlg:add_button(T("settings"), safe(on_settings), 2, 18, 1, 1)
+  w.ui = dlg:add_dropdown(3, 18, 1, 1)
+  fill_dropdown(w.ui, UI_LANGS, prefs.ui)
+  dlg:add_button(T("close"), on_close, 4, 18, 1, 1)
   dlg:show()
   prefill()
 end
@@ -618,7 +863,7 @@ local function missing_functions()
   if not (io and io.popen) then missing[#missing + 1] = "io.popen" end
   if not (io and io.open) then missing[#missing + 1] = "io.open" end
   if not (os and os.execute) then missing[#missing + 1] = "os.execute" end
-  if not (os and os.remove) then missing[#missing + 1] = "os.remove" end
+  if not (os and os.remove and os.rename) then missing[#missing + 1] = "os.remove/os.rename" end
   return missing
 end
 
@@ -627,22 +872,25 @@ function activate()
   show_dialog()
   local missing = missing_functions()
   if #missing > 0 then
-    set_status("This VLC build blocks: " .. table.concat(missing, ", ") ..
-               ". SubHub cannot run the helper. Send this message to support.")
+    set_status(T("blocked", table.concat(missing, ", ")))
     vlc.msg.warn("subhub: missing functions: " .. table.concat(missing, ", "))
-  else
-    vlc.msg.dbg("subhub: all needed functions are available")
-    safe(run_auto)()
+    return
   end
+  safe(ensure_helper)()     -- start the background helper once
+  safe(run_auto)()
 end
 
 function deactivate()
   if dlg then
     safe(save_prefs)()
+    if w.ui and w.ui:get_value() ~= nil then
+      local chosen = (UI_LANGS[w.ui:get_value()] or UI_LANGS[1])[2]
+      if chosen ~= ui then vlc.msg.info("subhub: " .. T("ui_next")) end
+    end
     dlg:delete()
   end
   dlg, w, results = nil, {}, {}
-  last_auto_uri = nil
+  last_auto_uri, pending_search, pending_confirm = nil, nil, nil
 end
 
 function close()
@@ -651,7 +899,7 @@ end
 
 function input_changed()
   if dlg then
-    prefill()
+    safe(prefill)()
     safe(run_auto)()   -- only when the Auto box is checked and the video changed
   end
 end

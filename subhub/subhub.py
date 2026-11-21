@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import html
 import http.cookiejar
 import io
@@ -35,6 +36,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -47,7 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -1154,7 +1156,7 @@ class AnthropicTranslator:
         except subhub_config.ConfigError as e:
             raise SubHubError(str(e)) from None
         remember_secret(self.key)
-        self.model = str(svc.get("model") or "") or env("SUBHUB_TRANSLATE_MODEL") or "claude-haiku-4-5"
+        self.model = str(svc.get("model") or "") or env("SUBHUB_TRANSLATE_MODEL") or DEFAULT_MODEL
         url = str(svc.get("url") or self.url)
         if not url.lower().startswith("https://"):
             raise SubHubError("The translation URL must start with https://")
@@ -1162,21 +1164,45 @@ class AnthropicTranslator:
         if not self.key:
             raise SubHubError("The Claude API key is not set. Open Settings to add it.")
 
-    def translate(self, texts: list[str], target: str) -> list[str]:
+    def _ask(self, system: str, user: str, max_tokens: int = 8000) -> str:
+        body = {"model": self.model, "max_tokens": max_tokens, "system": system,
+                "messages": [{"role": "user", "content": user}]}
+        headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01",
+                   "Accept": "application/json"}
+        data = self.http.get_json(self.url, method="POST", headers=headers, json_body=body,
+                                  timeout=TRANSLATE_TIMEOUT)
+        return "".join(part.get("text", "") for part in data.get("content") or []
+                       if isinstance(part, dict))
+
+    def make_glossary(self, texts: list[str], target: str) -> dict[str, str]:
+        """Ask once for the names in the subtitle and one fixed translation for each."""
+        lang = LANG_NAMES.get(target, target)
+        sample = "\n".join(texts)[:20000]
+        system = (f"List the proper names (people, places, organizations, nicknames) in these "
+                  f"subtitles and give ONE {lang} spelling for each, to use everywhere. "
+                  "Return only a JSON object: {\"Name\": \"translation\"}. At most 80 names.")
+        text = self._ask(system, sample, max_tokens=3000)
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return {}
+        try:
+            data = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return {}
+        return {str(k)[:60]: str(v)[:60] for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
+
+    def translate(self, texts: list[str], target: str, glossary: dict | None = None) -> list[str]:
         lang = LANG_NAMES.get(target, target)
         system = (f"You translate movie and TV subtitles into {lang}. "
                   "Translate each item of the JSON array. Keep the meaning and the tone. "
                   "Keep each item short enough for a subtitle. Keep line breaks (\\n) and "
                   "HTML tags such as <i> unchanged. Do not merge or split items. "
                   f"Return only a JSON array of exactly {len(texts)} strings, in the same order.")
-        body = {"model": self.model, "max_tokens": 8000, "system": system,
-                "messages": [{"role": "user", "content": json.dumps(texts, ensure_ascii=False)}]}
-        headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01",
-                   "Accept": "application/json"}
-        data = self.http.get_json(self.url, method="POST", headers=headers, json_body=body,
-                                  timeout=TRANSLATE_TIMEOUT)
-        text = "".join(part.get("text", "") for part in data.get("content") or []
-                       if isinstance(part, dict))
+        if glossary:
+            names = "; ".join(f"{k} = {v}" for k, v in list(glossary.items())[:80])
+            system += f" Always write these names exactly like this: {names}."
+        text = self._ask(system, json.dumps(texts, ensure_ascii=False))
         start, end = text.find("["), text.rfind("]")
         if start < 0 or end <= start:
             raise SubHubError("The translation answer has no JSON array")
@@ -1191,7 +1217,7 @@ class AnthropicTranslator:
 
 
 def translate_srt(text: str, target: str, translator, batch_size: int = 60,
-                  workers: int = 4, progress=None) -> tuple[str, int]:
+                  workers: int = 4, progress=None, glossary: dict | None = None) -> tuple[str, int]:
     """Translate an SRT text. Return (new text, number of failed cues)."""
     cues = parse_srt(text)
     if not cues:
@@ -1200,17 +1226,19 @@ def translate_srt(text: str, target: str, translator, batch_size: int = 60,
     failed = 0
     done = 0
 
+    kw = {"glossary": glossary} if glossary else {}
+
     def work(idx: list[int]) -> tuple[list[int], list[str] | None]:
         texts = ["\n".join(cues[i].lines) for i in idx]
         try:
-            return idx, translator.translate(texts, target)
+            return idx, translator.translate(texts, target, **kw)
         except SubHubError:
             if len(idx) == 1:
                 return idx, None
             half = len(idx) // 2  # retry once with smaller batches
             try:
-                a = translator.translate(texts[:half], target)
-                b = translator.translate(texts[half:], target)
+                a = translator.translate(texts[:half], target, **kw)
+                b = translator.translate(texts[half:], target, **kw)
                 return idx, a + b
             except SubHubError:
                 return idx, None
@@ -1228,13 +1256,90 @@ def translate_srt(text: str, target: str, translator, batch_size: int = 60,
     return compose_srt(cues), failed
 
 
+DEFAULT_MODEL = "claude-haiku-5-5"
+# USD per million tokens (input, output). Source: anthropic.com, November 2026.
+# Unknown models get no price in the estimate.
+MODEL_PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-haiku-4-5": (1.00, 5.00)}
+RTL_LANGS = {"he", "ar", "fa", "ur", "yi"}
+RLM = "\u200f"
+
+
+def rtl_fix(text: str) -> str:
+    """Add a right-to-left mark at both ends of each line.
+
+    VLC then shows punctuation and numbers on the correct side in Hebrew.
+    """
+    cues = parse_srt(text)
+    for c in cues:
+        c.lines = [l if not l.strip() or l.startswith(RLM) else f"{RLM}{l}{RLM}" for l in c.lines]
+    return compose_srt(cues)
+
+
+def make_dual(original: str, translated: str) -> str:
+    """Original lines on top, translation below, with the original timing."""
+    a, b = parse_srt(original), parse_srt(translated)
+    if len(a) != len(b):
+        raise SubHubError("Cannot build dual subtitles: the line counts differ")
+    for ca, cb in zip(a, b):
+        ca.lines = [l for l in ca.lines if l.strip()] + [l for l in cb.lines if l.strip()]
+    return compose_srt(a)
+
+
+def cache_path(work_dir: Path, text: str, target: str, model: str) -> Path:
+    key = hashlib.sha256(f"{model}\n{target}\n{text}".encode("utf-8")).hexdigest()[:32]
+    return work_dir / "cache" / f"{key}.srt"
+
+
+def load_glossary_file(work_dir: Path) -> dict[str, str]:
+    """User glossary: data/glossary.txt, one 'Name = translation' per line."""
+    path = work_dir / "glossary.txt"
+    out: dict[str, str] = {}
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip()[:60]] = v.strip()[:60]
+    return out
+
+
+def estimate_cost(text: str, model: str) -> tuple[int, int, float | None]:
+    """Return (cues, characters, estimated USD or None).
+
+    Rough rule: 1 token per 3 characters of input; the output is about 1.5 times
+    the input text tokens (Hebrew needs more tokens). Plus prompt overhead per batch
+    and one glossary request.
+    """
+    cues = parse_srt(text)
+    chars = sum(len("\n".join(c.lines)) for c in cues)
+    tokens_in = chars / 3 + 400 * (len(cues) // 60 + 1) + min(chars, 20000) / 3
+    tokens_out = chars / 3 * 1.5 + 1500
+    price = MODEL_PRICES.get(model)
+    usd = None if price is None else (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
+    return len(cues), chars, usd
+
+
+def translator_model() -> str:
+    svc = next((s for s in load_config().get("services", [])
+                if s.get("type") == "anthropic" and s.get("enabled", True)), None) or {}
+    return str(svc.get("model") or "") or env("SUBHUB_TRANSLATE_MODEL") or DEFAULT_MODEL
+
+
 # --------------------------------------------------------------------------
 # Actions
 # --------------------------------------------------------------------------
 
+_TLS = threading.local()
+
+
 def emit(*fields) -> None:
     clean = [re.sub(r"[\t\r\n]+", " ", str(f)) for f in fields]
-    print("\t".join(clean), flush=True)
+    line = "\t".join(clean)
+    out = getattr(_TLS, "out", None)
+    if out is not None:
+        out.append(line)        # the background helper collects the lines
+    elif sys.stdout is not None:
+        print(line, flush=True)
 
 
 def build_query(req: dict) -> Query:
@@ -1315,8 +1420,7 @@ def write_status(work_dir: Path, *fields) -> None:
     os.replace(tmp, work_dir / "translate_status.txt")
 
 
-def action_translate(req: dict, http: Http, work_dir: Path) -> None:
-    """Background job: translate a downloaded SRT and write a status file."""
+def _translate_source(req: dict) -> tuple[str, Path, str]:
     target = str(req.get("target") or "")
     if not LANG_RE.match(target):
         raise SubHubError("Invalid target language")
@@ -1325,12 +1429,45 @@ def action_translate(req: dict, http: Http, work_dir: Path) -> None:
         raise SubHubError("Translation needs a downloaded .srt file")
     if src_path.stat().st_size > MAX_SUB_FILE:
         raise SubHubError("The subtitle file is too large to translate")
+    text = src_path.read_text(encoding="utf-8-sig", errors="replace").replace(RLM, "")
+    return target, src_path, text
+
+
+def action_estimate(req: dict, http: Http, work_dir: Path) -> None:
+    """Fast, local: how big is the job and what does it cost (estimate)."""
+    target, _src, text = _translate_source(req)
+    model = translator_model()
+    cues, chars, usd = estimate_cost(text, model)
+    cached = cache_path(work_dir, text, target, model).is_file()
+    emit("EST", cues, chars, "" if usd is None else f"{usd:.4f}", int(cached), model)
+
+
+def action_translate(req: dict, http: Http, work_dir: Path) -> None:
+    """Background job: translate a downloaded SRT and write a status file."""
+    target, src_path, text = _translate_source(req)
     write_status(work_dir, "RUNNING", "0%")
     translator = AnthropicTranslator(http)
-    text = src_path.read_text(encoding="utf-8-sig", errors="replace")
-    new_text, failed = translate_srt(
-        text, target, translator,
-        progress=lambda d, t: write_status(work_dir, "RUNNING", f"{d * 100 // t}%"))
+    cache = cache_path(work_dir, text, target, translator.model)
+    failed = 0
+    if cache.is_file():
+        new_text = cache.read_text(encoding="utf-8")
+    else:
+        glossary = {}
+        try:
+            glossary = translator.make_glossary(["\n".join(c.lines) for c in parse_srt(text)], target)
+        except SubHubError:
+            pass  # translate without a glossary
+        glossary.update(load_glossary_file(work_dir))   # the user's names win
+        new_text, failed = translate_srt(
+            text, target, translator, glossary=glossary,
+            progress=lambda d, t: write_status(work_dir, "RUNNING", f"{d * 100 // t}%"))
+        if not failed:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(new_text, encoding="utf-8")
+    if target in RTL_LANGS:
+        new_text = rtl_fix(new_text)
+    if str(req.get("dual") or "") == "1":
+        new_text = make_dual(text, new_text)
     media_uri = str(req.get("media_uri") or "")
     video = uri_to_path(media_uri) if media_uri else None
     if video is None or video.parent.resolve() != src_path.resolve().parent:
@@ -1365,6 +1502,115 @@ def test_service(svc: dict, http: Http | None = None) -> str:
     return f"OK. {len(results)} results. First: [{results[0].lang}] {results[0].release[:80]}"
 
 
+ACTIONS = {"search": lambda r, h, w: action_search(r, h),
+           "download": action_download, "translate": action_translate,
+           "estimate": action_estimate}
+
+
+def run_request(req: dict, work_dir: Path) -> bool:
+    """Run one request. The result goes out through emit(). Return True on success."""
+    action = str(req.get("action") or "")
+    try:
+        func = ACTIONS.get(action)
+        if func is None:
+            raise SubHubError("Unknown action")
+        func(req, Http(), work_dir)
+        return True
+    except SubHubError as e:
+        log_error(work_dir, e)
+        if action == "translate":
+            write_status(work_dir, "ERROR", str(e))
+        emit("ERR", str(e))
+    except Exception as e:  # noqa: BLE001
+        # SECURITY: show a generic message. Details go to the local log only.
+        log_error(work_dir, e)
+        if action == "translate":
+            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log")
+        emit("ERR", "Unexpected error. See subhub.log in the SubHub data folder")
+    return False
+
+
+def read_request(path: Path) -> dict:
+    req = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(req, dict):
+        raise SubHubError("The request file is not valid")
+    return req
+
+
+def write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops: int | None = None) -> None:
+    """Background helper: take requests from data/queue, answer in <id>.out.
+
+    VLC starts it once, so there is no new process (and no console window)
+    for each search or download. No network port is opened.
+    It stops after idle_seconds without requests, when data/queue/stop exists,
+    or when subhub.py changes on disk (so a new version is used next time).
+    """
+    queue_dir = work_dir / "queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    alive = work_dir / "helper.alive"
+    stop = queue_dir / "stop"
+    me = Path(__file__).resolve()
+    start_mtime = me.stat().st_mtime
+    last_work = time.time()
+    loops = 0
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+    def handle(job: Path) -> None:
+        _TLS.out = []
+        try:
+            try:
+                req = read_request(job)
+            except (OSError, ValueError, SubHubError):
+                emit("ERR", "The request file is not valid")
+            else:
+                run_request(req, Path(str(req.get("work_dir") or work_dir)))
+                if req.get("action") == "translate":
+                    return       # the result is in translate_status.txt
+            write_atomic(job.with_suffix(".out"), "\n".join(_TLS.out) + "\n")
+        finally:
+            _TLS.out = None
+            try:
+                job.unlink()
+            except OSError:
+                pass
+
+    try:
+        while True:
+            loops += 1
+            write_atomic(alive, f"{os.getpid()}\t{time.time():.0f}\n")
+            for req in sorted(queue_dir.glob("*.json")):
+                job = req.with_suffix(".work")
+                try:
+                    os.replace(req, job)       # claim the request
+                except OSError:
+                    continue
+                last_work = time.time()
+                pool.submit(handle, job)
+            if stop.exists() or time.time() - last_work > idle_seconds:
+                break
+            try:
+                if me.stat().st_mtime != start_mtime:
+                    break                       # a new version was installed
+            except OSError:
+                pass
+            if max_loops is not None and loops >= max_loops:
+                break
+            time.sleep(poll)
+    finally:
+        pool.shutdown(wait=True)
+        for f in (alive, stop):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
 def main(argv: list[str]) -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -1372,45 +1618,25 @@ def main(argv: list[str]) -> int:
         pass
     load_dotenv(SCRIPT_DIR / ".env")
     work_dir = SCRIPT_DIR / "data"
-    if len(argv) != 3 or argv[1] != "--request":
-        emit("ERR", "Usage: subhub.py --request <file.json>")
-        return 2
-    action = ""
-    try:
-        req_path = Path(argv[2])
-        req = json.loads(req_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(req, dict):
-            raise SubHubError("The request file is not valid")
-        try:
-            req_path.unlink()  # the request is used once
-        except OSError:
-            pass
-        if req.get("work_dir"):
-            work_dir = Path(str(req["work_dir"]))
-        action = str(req.get("action") or "")
-        http = Http()
-        if action == "search":
-            action_search(req, http)
-        elif action == "download":
-            action_download(req, http, work_dir)
-        elif action == "translate":
-            action_translate(req, http, work_dir)
-        else:
-            raise SubHubError("Unknown action")
+    if len(argv) == 2 and argv[1] == "--serve":
+        serve(work_dir)
         return 0
-    except SubHubError as e:
-        log_error(work_dir, e)
-        if action == "translate":
-            write_status(work_dir, "ERROR", str(e))
-        emit("ERR", str(e))
+    if len(argv) != 3 or argv[1] != "--request":
+        emit("ERR", "Usage: subhub.py --request <file.json> | --serve")
+        return 2
+    req_path = Path(argv[2])
+    try:
+        req = read_request(req_path)
+    except (OSError, ValueError, SubHubError):
+        emit("ERR", "The request file is not valid")
         return 1
-    except Exception as e:  # noqa: BLE001
-        # SECURITY: show a generic message. Details go to the local log only.
-        log_error(work_dir, e)
-        if action == "translate":
-            write_status(work_dir, "ERROR", "Unexpected error. See subhub.log")
-        emit("ERR", "Unexpected error. See subhub.log in the SubHub data folder")
-        return 1
+    try:
+        req_path.unlink()  # the request is used once
+    except OSError:
+        pass
+    if req.get("work_dir"):
+        work_dir = Path(str(req["work_dir"]))
+    return 0 if run_request(req, work_dir) else 1
 
 
 if __name__ == "__main__":

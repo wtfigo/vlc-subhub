@@ -86,7 +86,7 @@ TYPES: dict[str, dict] = {
         "fields": ["api_key"],
         "required": ["api_key"],
         "env": {"api_key": "ANTHROPIC_API_KEY"},
-        "help": "Used for automatic translation. Model is optional (default claude-haiku-4-5).",
+        "help": "Used for automatic translation. Model is optional (default claude-haiku-5-5).",
     },
 }
 

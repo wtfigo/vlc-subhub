@@ -5,6 +5,7 @@ All network calls are replaced by a fake HTTP client. Test data is invented.
 import io
 import json
 import sys
+import time
 import tempfile
 import unittest
 import zipfile
@@ -307,10 +308,15 @@ class ActionTests(unittest.TestCase):
 
     def test_translate_action_status_file(self):
         class Fake:
+            model = "fake-model"
+
             def __init__(self, http):
                 pass
 
-            def translate(self, texts, target):
+            def make_glossary(self, texts, target):
+                return {}
+
+            def translate(self, texts, target, glossary=None):
                 return ["[he] " + t for t in texts]
         with tempfile.TemporaryDirectory() as d:
             video = Path(d) / "Movie.mkv"
@@ -564,3 +570,103 @@ class MatchTests(unittest.TestCase):
             finally:
                 sys.stdout = old
             self.assertIn("E\t", buf.getvalue())
+
+
+class TranslateExtrasTests(unittest.TestCase):
+    def test_rtl_fix(self):
+        out = subhub.rtl_fix(SRT)
+        cue = subhub.parse_srt(out)[0]
+        self.assertEqual(cue.lines, ["\u200fHello\u200f"])
+        self.assertEqual(subhub.rtl_fix(out), out)  # no double marks
+
+    def test_dual(self):
+        tr = SRT.replace("Hello", "שלום")
+        cues = subhub.parse_srt(subhub.make_dual(SRT, tr))
+        self.assertEqual(cues[0].lines, ["Hello", "שלום"])
+        self.assertEqual(cues[0].timing, "00:00:01,000 --> 00:00:02,000")
+
+    def test_estimate_and_price(self):
+        cues, chars, usd = subhub.estimate_cost(SRT, "claude-haiku-5-5")
+        self.assertEqual(cues, 2)
+        self.assertGreater(usd, 0)
+        self.assertLess(usd, 0.01)
+        self.assertIsNone(subhub.estimate_cost(SRT, "unknown-model")[2])
+
+    def _run_translate(self, d, fake_cls, extra=None):
+        video = Path(d) / "Movie.mkv"
+        video.write_bytes(b"")
+        src = Path(d) / "Movie.srt"
+        src.write_text(SRT, encoding="utf-8")
+        old_cls, old_out = subhub.AnthropicTranslator, sys.stdout
+        subhub.AnthropicTranslator = fake_cls
+        sys.stdout = io.StringIO()
+        try:
+            req = {"path": str(src), "target": "he", "media_uri": video.as_uri()}
+            req.update(extra or {})
+            subhub.action_translate(req, FakeHttp({}), Path(d) / "data")
+        finally:
+            subhub.AnthropicTranslator, sys.stdout = old_cls, old_out
+        return src.read_text(encoding="utf-8-sig")
+
+    def test_cache_glossary_dual(self):
+        calls = {"translate": 0, "glossary": None}
+
+        class Fake:
+            model = "fake-model"
+
+            def __init__(self, http):
+                pass
+
+            def make_glossary(self, texts, target):
+                return {"Hello": "הלו"}
+
+            def translate(self, texts, target, glossary=None):
+                calls["translate"] += 1
+                calls["glossary"] = glossary
+                return ["[he] " + t for t in texts]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "data").mkdir()
+            (Path(d) / "data" / "glossary.txt").write_text("Joe = יוסי\n", encoding="utf-8")
+            first = self._run_translate(d, Fake)
+            self.assertEqual(calls["glossary"], {"Hello": "הלו", "Joe": "יוסי"})
+            self.assertIn("\u200f[he] Hello\u200f", first)
+            n = calls["translate"]
+            dual = self._run_translate(d, Fake, {"dual": "1"})   # same source: from cache
+            self.assertEqual(calls["translate"], n)
+            self.assertIn("Hello\n\u200f[he] Hello\u200f", dual.replace("\r\n", "\n"))
+
+    def test_estimate_action_reports_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "Movie.srt"
+            src.write_text(SRT, encoding="utf-8")
+            buf, old = io.StringIO(), sys.stdout
+            sys.stdout = buf
+            try:
+                subhub.action_estimate({"path": str(src), "target": "he"}, FakeHttp({}), Path(d))
+            finally:
+                sys.stdout = old
+            f = buf.getvalue().strip().split("\t")
+            self.assertEqual((f[0], f[1], f[4]), ("EST", "2", "0"))
+
+
+class ServeTests(unittest.TestCase):
+    def test_queue_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            q = work / "queue"
+            q.mkdir()
+            (q / "r1.json").write_text(json.dumps({"action": "nope", "work_dir": d}))
+            subhub.serve(work, poll=0.01, max_loops=3)
+            out = (q / "r1.out").read_text(encoding="utf-8")
+            self.assertIn("ERR\tUnknown action", out)
+            self.assertFalse((q / "r1.json").exists() or (q / "r1.work").exists())
+            self.assertFalse((work / "helper.alive").exists())   # removed on exit
+
+    def test_stop_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            (work / "queue").mkdir()
+            (work / "queue" / "stop").write_text("")
+            t0 = time.time()
+            subhub.serve(work, poll=0.01)
+            self.assertLess(time.time() - t0, 2)
