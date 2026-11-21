@@ -52,7 +52,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -2274,16 +2274,66 @@ def write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops: int | None = None) -> None:
+def _take_lock(path: Path):
+    """Only one helper may run. Returns the open lock file, or None if taken."""
+    try:
+        f = open(path, "a+b")
+    except OSError:
+        return None
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _drop_lock(f) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        f.close()
+    except OSError:
+        pass
+
+
+def _respawn(script: Path) -> None:
+    """Start the new version of the helper with no console window."""
+    flags = (0x08000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
+    try:
+        # SECURITY: argument list, no shell. sys.executable is the running pythonw.exe.
+        subprocess.Popen([sys.executable, str(script), "--serve", "--resident"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         close_fds=True, creationflags=flags, cwd=str(script.parent))
+    except OSError:
+        pass
+
+
+def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops: int | None = None,
+          resident: bool = False) -> None:
     """Background helper: take requests from data/queue, answer in <id>.out.
 
-    VLC starts it once, so there is no new process (and no console window)
+    Requests come as files, so there is no new process (and no console window)
     for each search or download. No network port is opened.
-    It stops after idle_seconds without requests, when data/queue/stop exists,
-    or when subhub.py changes on disk (so a new version is used next time).
+    Normal mode (started by VLC): stops after idle_seconds without requests.
+    Resident mode (started hidden at Windows sign-in): does not stop when idle,
+    and checks the queue less often when idle (1 s).
+    Both modes stop when data/queue/stop exists. When subhub.py changes on disk,
+    normal mode stops; resident mode starts the new version, then stops.
     """
     queue_dir = work_dir / "queue"
     queue_dir.mkdir(parents=True, exist_ok=True)
+    lock = _take_lock(work_dir / "helper.lock")
+    if lock is None:
+        return                                  # another helper runs
     alive = work_dir / "helper.alive"
     stop = queue_dir / "stop"
     me = Path(__file__).resolve()
@@ -2312,10 +2362,15 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
             except OSError:
                 pass
 
+    changed = False
+    last_beat = 0.0
     try:
         while True:
             loops += 1
-            write_atomic(alive, f"{os.getpid()}\t{time.time():.0f}\n")
+            now = time.time()
+            if now - last_beat >= 2:            # VLC treats the helper as dead after 10 s
+                write_atomic(alive, f"{os.getpid()}\t{now:.0f}\n")
+                last_beat = now
             for req in sorted(queue_dir.glob("*.json")):
                 job = req.with_suffix(".work")
                 try:
@@ -2324,16 +2379,18 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
                     continue
                 last_work = time.time()
                 pool.submit(handle, job)
-            if stop.exists() or time.time() - last_work > idle_seconds:
+            idle = time.time() - last_work
+            if stop.exists() or (not resident and idle > idle_seconds):
                 break
             try:
                 if me.stat().st_mtime != start_mtime:
-                    break                       # a new version was installed
+                    changed = True              # a new version was installed
+                    break
             except OSError:
                 pass
             if max_loops is not None and loops >= max_loops:
                 break
-            time.sleep(poll)
+            time.sleep(poll if (not resident or idle < 60) else max(poll, 1.0))
     finally:
         pool.shutdown(wait=True)
         for f in (alive, stop):
@@ -2341,6 +2398,9 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
                 f.unlink()
             except OSError:
                 pass
+        _drop_lock(lock)
+    if resident and changed:
+        _respawn(me)
 
 
 def main(argv: list[str]) -> int:
@@ -2350,11 +2410,11 @@ def main(argv: list[str]) -> int:
         pass
     load_dotenv(SCRIPT_DIR / ".env")
     work_dir = SCRIPT_DIR / "data"
-    if len(argv) == 2 and argv[1] == "--serve":
-        serve(work_dir)
+    if len(argv) in (2, 3) and argv[1] == "--serve" and argv[2:] in ([], ["--resident"]):
+        serve(work_dir, resident=argv[2:] == ["--resident"])
         return 0
     if len(argv) != 3 or argv[1] != "--request":
-        emit("ERR", "Usage: subhub.py --request <file.json> | --serve")
+        emit("ERR", "Usage: subhub.py --request <file.json> | --serve [--resident]")
         return 2
     req_path = Path(argv[2])
     try:

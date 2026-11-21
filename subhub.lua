@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.7.1"
+local VERSION = "0.7.2"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -399,7 +399,9 @@ local function ensure_helper()
   if helper_alive() then return true end
   if helper_failed or not file_exists(script_path()) then return false end
   if not sleep_ms(1) then return false end      -- no way to wait: use run_popen
-  launch_detached(script_path(), " --serve")
+  -- Resident: the helper stays after this start, so VLC does not start it again
+  -- (each start from VLC goes through cmd.exe and shows a console for a moment).
+  launch_detached(script_path(), " --serve --resident")
   for _ = 1, 60 do                             -- up to 6 seconds
     sleep_ms(100)
     if helper_alive() then return true end

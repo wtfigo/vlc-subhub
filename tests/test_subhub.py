@@ -673,6 +673,32 @@ class ServeTests(unittest.TestCase):
             self.assertLess(time.time() - t0, 2)
 
 
+    def test_resident_ignores_idle_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            t0 = time.time()
+            subhub.serve(work, idle_seconds=0, poll=0.01, max_loops=20, resident=True)
+            # Normal mode stops at once (idle_seconds=0); resident mode runs all 20 loops.
+            self.assertGreaterEqual(time.time() - t0, 0.15)
+
+    def test_second_helper_exits_when_lock_is_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            (work / "queue").mkdir()
+            lock = subhub._take_lock(work / "helper.lock")
+            self.assertIsNotNone(lock)
+            try:
+                (work / "queue" / "r1.json").write_text(json.dumps({"action": "nope", "work_dir": d}))
+                t0 = time.time()
+                subhub.serve(work, poll=0.01, resident=True)
+                self.assertLess(time.time() - t0, 1)
+                self.assertTrue((work / "queue" / "r1.json").exists())   # not taken
+            finally:
+                subhub._drop_lock(lock)
+            again = subhub._take_lock(work / "helper.lock")
+            self.assertIsNotNone(again)
+            subhub._drop_lock(again)
+
 class TimingTests(unittest.TestCase):
     def test_shift(self):
         out = subhub.shift_srt(SRT, 1500)

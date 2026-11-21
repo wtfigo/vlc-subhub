@@ -50,6 +50,7 @@ if ($removeKeys) {
     Write-Host "Removed SubHub. Your keys and settings are kept in $sub" -ForegroundColor Green
 }
 
+Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "SubHub helper.lnk") -Force -ErrorAction SilentlyContinue
 $menu = Join-Path ([Environment]::GetFolderPath("Programs")) "SubHub"
 Remove-Item $menu -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Restart VLC to finish."

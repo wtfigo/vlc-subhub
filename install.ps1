@@ -107,6 +107,7 @@ foreach ($f in "subhub.py", "subhub_config.py", "subhub_settings.py") {
 }
 Copy-Item (Join-Path $src "VERSION") $sub -Force
 Copy-Item (Join-Path $src "uninstall.ps1") $sub -Force
+Copy-Item (Join-Path $src "subhub\autostart.ps1") $sub -Force
 Remove-Item (Join-Path $sub "__pycache__") -Recurse -Force -ErrorAction SilentlyContinue
 if ($py) { Set-Content -Path (Join-Path $sub "python_path.txt") -Value $py -Encoding ASCII }
 # The update check compares this folder's VERSION with the installed one.
@@ -157,7 +158,19 @@ try {
     Warn "Could not create the Start menu shortcuts. SubHub works without them."
 }
 
-# 8. Done -------------------------------------------------------------------
+# 8. Background helper at sign-in (no black window in VLC) ------------------
+Step "Background helper"
+if ($py) {
+    try {
+        & (Join-Path $sub "autostart.ps1")
+    } catch {
+        Warn "Could not turn on the background helper: $($_.Exception.Message). VLC starts it when needed (a black window shows for a moment)."
+    }
+} else {
+    Warn "Skipped: Python is missing."
+}
+
+# 9. Done -------------------------------------------------------------------
 Step "Done"
 Write-Host "   1. Restart VLC."
 Write-Host "   2. Open View > SubHub - subtitle search."
