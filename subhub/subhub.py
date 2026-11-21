@@ -55,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -1473,8 +1473,8 @@ def resolve_imdb(q: Query, sources: dict[str, Source]) -> tuple[str, list[str]]:
     return "", warnings
 
 
-def search_all(q: Query, sources: dict[str, Source],
-               video_name: str = "") -> tuple[list[Result], list[tuple[str, str]]]:
+def search_all(q: Query, sources: dict[str, Source], video_name: str = "",
+               memory: dict | None = None) -> tuple[list[Result], list[tuple[str, str]]]:
     warnings: list[tuple[str, str]] = []
     active = {}
     for name, src in sources.items():
@@ -1539,10 +1539,14 @@ def search_all(q: Query, sources: dict[str, Source],
     order.setdefault("en", len(order))      # English first among the others: easy to translate
     priority = {name: i for i, name in enumerate(sources)}  # order in Settings
     types = {name: src.type_ for name, src in sources.items()}
+    # Feature 4: the release group and source that worked for this series before.
+    entry = (memory or {}).get(series_key(q.title)) if q.is_episode else None
     for r in results:
         r.hi = r.hi or is_hi(r.release)
         r.score = match_score(r.release, video_name or q.title)
         r.pct = match_percent(r, q.languages, bool(video_name), types.get(r.source, ""))
+        if entry and r.pct < 100:
+            r.pct = min(99, r.pct + memory_bonus(r, entry))
     results.sort(key=lambda r: (-r.pct, order.get(r.lang, 99), priority.get(r.source, 99), -r.downloads))
     seen, unique = set(), []
     for r in results:
@@ -1658,27 +1662,82 @@ def old_subtitles(folder: Path, stem: str, keep: Path) -> list[Path]:
     return out
 
 
-def write_output(text: str, media_uri: str, fallback_dir: Path, ext: str, release: str) -> Path:
-    """Save the subtitle as <video name><ext> next to the video and remove old ones.
+MAX_BACKUPS = 10           # per video
 
-    VLC loads a subtitle with the same name as the video automatically.
-    """
-    if ext not in SUB_EXTS:
-        ext = ".srt"
+
+def backup_key(folder: Path, stem: str) -> str:
+    """One backup folder per video (folder + name), without path text in the name."""
+    return hashlib.sha256(f"{folder}\n{stem}".lower().encode("utf-8")).hexdigest()[:16]
+
+
+def backup_file(src: Path, backup_dir: Path, key: str, move: bool) -> Path | None:
+    """Keep a copy of a subtitle before SubHub replaces it. Never raises."""
+    try:
+        folder = backup_dir / key
+        folder.mkdir(parents=True, exist_ok=True)
+        # Name = time in ns, always larger than the last one (the Windows clock can
+        # give the same value twice), so sorting by name gives the order.
+        last = max((int(f.name.split("_", 1)[0]) for f in folder.iterdir()
+                    if f.name.split("_", 1)[0].isdigit()), default=0)
+        dest = folder / f"{max(time.time_ns(), last + 1):020d}_{safe_name(src.name)}"
+        dest.write_bytes(src.read_bytes())
+        if move:
+            try:
+                src.unlink()
+            except OSError:
+                pass  # in use by VLC: the copy is safe, the file goes next time
+        old = sorted(folder.iterdir())
+        for extra in old[:-MAX_BACKUPS]:
+            extra.unlink()
+        return dest
+    except OSError:
+        return None
+
+
+def latest_backup(backup_dir: Path, key: str) -> Path | None:
+    folder = backup_dir / key
+    try:
+        files = sorted(f for f in folder.iterdir() if f.is_file())
+    except OSError:
+        return None
+    return files[-1] if files else None
+
+
+def output_targets(media_uri: str, fallback_dir: Path, release: str) -> list[tuple[Path, str]]:
     video = uri_to_path(media_uri) if media_uri else None
     targets = []
     if video is not None and video.parent.is_dir():
         targets.append((video.parent, safe_name(video.stem)))
-    fallback_dir.mkdir(parents=True, exist_ok=True)
     targets.append((fallback_dir, safe_name(video.stem if video else release)))
-    payload = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
-    for folder, stem in targets:
+    return targets
+
+
+def write_output(text: str | bytes, media_uri: str, fallback_dir: Path, ext: str, release: str,
+                 backup_dir: Path | None = None) -> Path:
+    """Save the subtitle as <video name><ext> next to the video.
+
+    VLC loads a subtitle with the same name as the video automatically. The
+    subtitles that it replaces (also a file the user put there) go to
+    data/backup/<video key>/, so "Previous subtitle" can bring them back.
+    """
+    if ext not in SUB_EXTS:
+        ext = ".srt"
+    backup_dir = backup_dir or fallback_dir.parent / "backup"
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    if isinstance(text, bytes):
+        payload = text
+    else:
+        payload = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
+    for folder, stem in output_targets(media_uri, fallback_dir, release):
         folder = folder.resolve()
         target = (folder / f"{stem}{ext}").resolve()
         # SECURITY: the file must stay inside the chosen folder.
         if target.parent != folder:
             raise SubHubError("Invalid output path")
+        key = backup_key(folder, stem)
         try:
+            if target.is_file() and target.read_bytes() != payload:
+                backup_file(target, backup_dir, key, move=False)
             # Overwrite in place ("wb"), not replace: VLC may hold the old file
             # open, and Windows allows writing to it but not deleting it.
             with open(target, "wb") as f:
@@ -1686,12 +1745,32 @@ def write_output(text: str, media_uri: str, fallback_dir: Path, ext: str, releas
         except OSError:
             continue  # folder not writable: try the fallback folder
         for old in old_subtitles(folder, stem, target):
-            try:
-                old.unlink()
-            except OSError:
-                pass  # in use by VLC: it is removed next time
+            backup_file(old, backup_dir, key, move=True)
         return target
     raise SubHubError("Could not save the subtitle file")
+
+
+def action_undo(req: dict, http: Http, work_dir: Path) -> None:
+    """Bring back the subtitle that SubHub replaced last (feature 8).
+
+    The current subtitle goes to the backup, so a second click brings it back.
+    """
+    media_uri = str(req.get("media_uri") or "")
+    if not media_uri:
+        raise SubHubError("Open the video first")
+    backup_dir = work_dir / "backup"
+    for folder, stem in output_targets(media_uri, work_dir / "subs", "subtitle"):
+        folder = folder.resolve()
+        last = latest_backup(backup_dir, backup_key(folder, stem))
+        if last is None:
+            continue
+        data = last.read_bytes()
+        ext = Path(last.name.split("_", 1)[-1]).suffix.lower()
+        last.unlink()
+        out = write_output(data, media_uri, work_dir / "subs", ext, stem, backup_dir)
+        emit("OK", out, "previous subtitle restored")
+        return
+    raise SubHubError("There is no previous subtitle for this video")
 
 
 # --------------------------------------------------------------------------
@@ -1725,9 +1804,14 @@ def compose_srt(cues: list[Cue]) -> str:
     return "\n\n".join(out) + "\n"
 
 
+# Languages where "you" and verbs change with the gender of the speaker or listener.
+GENDERED_LANGS = {"he", "ar", "fr", "es", "it", "pt", "ru", "uk", "pl", "cs", "ro"}
+
+
 class AnthropicTranslator:
     """Translate subtitle lines with the Claude API (Anthropic)."""
     url = "https://api.anthropic.com/v1/messages"
+    supports_context = True     # translate() takes context lines and the cast (feature 9)
 
     def __init__(self, http: Http, svc: dict | None = None) -> None:
         self.http = http
@@ -1777,7 +1861,26 @@ class AnthropicTranslator:
         return {str(k)[:60]: str(v)[:60] for k, v in data.items()
                 if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
 
-    def translate(self, texts: list[str], target: str, glossary: dict | None = None) -> list[str]:
+    def make_cast(self, texts: list[str]) -> dict[str, str]:
+        """Feature 9: the main characters and their gender ("m" / "f"), asked once."""
+        sample = "\n".join(texts)[:20000]
+        system = ("From these subtitles, list the main characters and their gender. "
+                  "Return only a JSON object: {\"Name\": \"m\" or \"f\"}. At most 20 names. "
+                  "Leave out a name when the gender is not clear.")
+        text = self._ask(system, sample, max_tokens=800)
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            return {}
+        try:
+            data = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k)[:40]: v for k, v in list(data.items())[:20] if v in ("m", "f")}
+
+    def translate(self, texts: list[str], target: str, glossary: dict | None = None,
+                  context: list[str] | None = None, cast: dict | None = None) -> list[str]:
         lang = LANG_NAMES.get(target, target)
         system = (f"You translate movie and TV subtitles into {lang}. "
                   "Translate each item of the JSON array. Keep the meaning and the tone. "
@@ -1787,7 +1890,20 @@ class AnthropicTranslator:
         if glossary:
             names = "; ".join(f"{k} = {v}" for k, v in list(glossary.items())[:80])
             system += f" Always write these names exactly like this: {names}."
-        text = self._ask(system, json.dumps(texts, ensure_ascii=False))
+        if target in GENDERED_LANGS:
+            system += (" Choose masculine or feminine forms (for example 'you' and verbs) from who "
+                       "speaks and who is spoken to. Use the earlier lines to decide. Keep the same "
+                       "form for the same person.")
+            if cast:
+                people = ", ".join(f"{k} ({'female' if v == 'f' else 'male'})" for k, v in cast.items())
+                system += f" Characters: {people}."
+        if context:
+            system += (" The input is a JSON object. 'before' has the lines just before, only to "
+                       "understand who speaks: do not translate or return them. Translate 'items'.")
+            user = json.dumps({"before": context, "items": texts}, ensure_ascii=False)
+        else:
+            user = json.dumps(texts, ensure_ascii=False)
+        text = self._ask(system, user)
         start, end = text.find("["), text.rfind("]")
         if start < 0 or end <= start:
             raise SubHubError("The translation answer has no JSON array")
@@ -1802,42 +1918,70 @@ class AnthropicTranslator:
 
 
 def translate_srt(text: str, target: str, translator, batch_size: int = 60,
-                  workers: int = 4, progress=None, glossary: dict | None = None) -> tuple[str, int]:
-    """Translate an SRT text. Return (new text, number of failed cues)."""
+                  workers: int = 4, progress=None, glossary: dict | None = None,
+                  resume: dict | None = None, save=None, cast: dict | None = None,
+                  context_lines: int = 3) -> tuple[str, int]:
+    """Translate an SRT text. Return (new text, number of failed cues).
+
+    resume: {cue index (str): translated lines} from a run that stopped (feature 10).
+    Only the other cues are sent. save(done) is called after each batch.
+    Each batch also gets the original lines just before it (feature 9).
+    """
     cues = parse_srt(text)
     if not cues:
         raise SubHubError("The subtitle file has no SRT cues")
-    batches = [list(range(i, min(i + batch_size, len(cues)))) for i in range(0, len(cues), batch_size)]
+    originals = ["\n".join(c.lines) for c in cues]
+    done: dict[str, list[str]] = {}
+    for k, v in (resume or {}).items():
+        if str(k).isdigit() and int(k) < len(cues) and isinstance(v, list) and all(isinstance(x, str) for x in v):
+            done[str(k)] = v
+    todo = [i for i in range(len(cues)) if str(i) not in done]
+    batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
     failed = 0
-    done = 0
+    count = len(done)
 
     kw = {"glossary": glossary} if glossary else {}
+    with_context = getattr(translator, "supports_context", False)
+    if with_context and cast:
+        kw["cast"] = cast
+
+    def call(texts: list[str], first: int):
+        extra = dict(kw)
+        if with_context and first > 0:
+            extra["context"] = originals[max(0, first - context_lines):first]
+        return translator.translate(texts, target, **extra)
 
     def work(idx: list[int]) -> tuple[list[int], list[str] | None]:
-        texts = ["\n".join(cues[i].lines) for i in idx]
+        texts = [originals[i] for i in idx]
         try:
-            return idx, translator.translate(texts, target, **kw)
+            return idx, call(texts, idx[0])
         except SubHubError:
             if len(idx) == 1:
                 return idx, None
             half = len(idx) // 2  # retry once with smaller batches
             try:
-                a = translator.translate(texts[:half], target, **kw)
-                b = translator.translate(texts[half:], target, **kw)
+                a = call(texts[:half], idx[0])
+                b = call(texts[half:], idx[half])
                 return idx, a + b
             except SubHubError:
                 return idx, None
 
+    if progress and count:
+        progress(count, len(cues))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         for idx, out in pool.map(work, batches):
             if out is None:
                 failed += len(idx)
             else:
                 for i, t in zip(idx, out):
-                    cues[i].lines = t.replace("\r", "").split("\n")
-            done += len(idx)
+                    done[str(i)] = t.replace("\r", "").split("\n")
+                if save:
+                    save(done)
+            count += len(idx)
             if progress:
-                progress(done, len(cues))
+                progress(count, len(cues))
+    for k, lines in done.items():
+        cues[int(k)].lines = lines
     return compose_srt(cues), failed
 
 
@@ -1897,7 +2041,8 @@ def estimate_cost(text: str, model: str) -> tuple[int, int, float | None]:
     """
     cues = parse_srt(text)
     chars = sum(len("\n".join(c.lines)) for c in cues)
-    tokens_in = chars / 3 + 400 * (len(cues) // 60 + 1) + min(chars, 20000) / 3
+    # Text + prompt per batch + 3 context lines per batch + glossary and cast requests.
+    tokens_in = chars / 3 * 1.05 + 500 * (len(cues) // 60 + 1) + 2 * min(chars, 20000) / 3
     tokens_out = chars / 3 * 1.5 + 1500
     price = MODEL_PRICES.get(model)
     usd = None if price is None else (tokens_in * price[0] + tokens_out * price[1]) / 1_000_000
@@ -1952,13 +2097,13 @@ def build_query(req: dict) -> Query:
     return q
 
 
-def action_search(req: dict, http: Http) -> None:
+def action_search(req: dict, http: Http, work_dir: Path | None = None) -> None:
     q = build_query(req)
     ids = req.get("sources") if isinstance(req.get("sources"), list) else None
     sources = build_sources(http, ids=ids)
     video = uri_to_path(str(req.get("media_uri") or ""))
     video_name = video.name if video is not None else ""
-    results, warnings = search_all(q, sources, video_name)
+    results, warnings = search_all(q, sources, video_name, memory=load_memory(work_dir))
     info = video_info(video)
     embedded = []
     for t in (info.subs if info else []):
@@ -2004,18 +2149,33 @@ def action_search(req: dict, http: Http) -> None:
         emit("ERR", "No subtitles found")
 
 
-def download_result(tok: dict, http: Http, media_uri: str, work_dir: Path,
-                    sources: dict | None = None) -> tuple[Path, str, Source | None]:
-    """Download (or extract) one result and save it next to the video.
+def _fetch_cache(work_dir: Path, tok: dict) -> Path:
+    key = hashlib.sha256(json.dumps({"s": tok.get("s"), "r": tok.get("r")}, sort_keys=True)
+                         .encode("utf-8")).hexdigest()[:24]
+    return work_dir / "cache" / "preview" / f"{key}.json"
 
-    Returns (path, note, source). The note says what SubHub fixed (frame rate).
+
+def fetch_subtitle(tok: dict, http: Http, media_uri: str, work_dir: Path,
+                   sources: dict | None = None) -> tuple[str, str, Source | None, str]:
+    """Get the subtitle text of one result: (text, ext, source, source type).
+
+    A preview keeps the text for one day, so "Download + load" after a preview
+    does not download again (and does not use OpenSubtitles quota twice).
     """
+    cache = _fetch_cache(work_dir, tok)
+    try:
+        if cache.is_file() and time.time() - cache.stat().st_mtime < 86400:
+            d = json.loads(cache.read_text(encoding="utf-8"))
+            if isinstance(d.get("text"), str) and d.get("ext") in SUB_EXTS:
+                return d["text"], d["ext"], None, str(d.get("type") or "")
+    except (OSError, ValueError):
+        pass
     video = uri_to_path(media_uri) if media_uri else None
-    note, src = "", None
+    src = None
     if tok.get("s") == "embedded":
         if video is None or not video.is_file():
             raise SubHubError("The video file is not available")
-        data, ext = extract_track(video, int(tok["r"].get("track", 0)), work_dir), ".srt"
+        data, ext, src_type = extract_track(video, int(tok["r"].get("track", 0)), work_dir), ".srt", "embedded"
     else:
         sources = sources if sources is not None else build_sources(http)
         src = sources.get(str(tok.get("s")))
@@ -2023,20 +2183,177 @@ def download_result(tok: dict, http: Http, media_uri: str, work_dir: Path,
             raise SubHubError("This service was removed or turned off in Settings. Search again.")
         q = build_query({"title": tok.get("n") or "x"})
         data, ext = extract_subtitle(src.download(tok["r"]), q)
+        src_type = src.type_
     text = decode_text(data, tok["l"])
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"text": text, "ext": ext, "type": src_type}), encoding="utf-8")
+    except OSError:
+        pass
+    return text, ext, src, src_type
+
+
+# ------------------------------------------------------------ quality check
+
+MOJIBAKE_RE = re.compile(r"Ã[\x80-\xbf]|×[\x80-\xbf\u0090-\u00bf]|Ø[\x80-\xbf]|Ã©|Ã¨|â€")
+HEBREW_RE = re.compile(r"[\u05d0-\u05ea]")
+LATIN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+TAG_RE = re.compile(r"<[^>]{1,40}>|\{[^}]{0,80}\}")
+
+
+def _ts(text: str) -> float | None:
+    m = TIME_RE.search(text)
+    if not m:
+        return None
+    h, mi, se, ms = (int(x) for x in m.groups())
+    return h * 3600 + mi * 60 + se + ms / 1000
+
+
+def _clock(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}"
+
+
+def quality_check(text: str, ext: str, lang: str, duration: float | None = None,
+                  src_type: str = "") -> tuple[int, list[str]]:
+    """Check a subtitle before the user watches it (feature 6). Return (0-100, warnings).
+
+    - Length: ends much earlier or later than the video (other version or frame rate).
+    - Reading speed: many lines faster than 25 characters per second.
+    - Machine translation / broken text: SubtitleCat, broken encoding, lines not
+      in the expected language, many repeated lines.
+    """
+    warnings: list[str] = []
+    if MOJIBAKE_RE.search(text[:20000]) and len(MOJIBAKE_RE.findall(text[:20000])) > 5:
+        warnings.append("broken encoding")
+    if ext != ".srt":
+        return max(0, 100 - 25 * len(warnings)), warnings
+    cues = parse_srt(text)
+    if not cues:
+        return 0, ["no subtitle lines"]
+    texts = [TAG_RE.sub("", " ".join(c.lines)).strip() for c in cues]
+    end = _ts(cues[-1].timing.split("-->")[-1])
+    if duration and end:
+        if end < duration * 0.85 - 60:
+            warnings.append(f"ends at {_clock(end)}, the video is {_clock(duration)}")
+        elif end > duration + 90:
+            warnings.append(f"longer than the video ({_clock(end)} / {_clock(duration)})")
+    fast = 0
+    for c, t in zip(cues, texts):
+        a, b = c.timing.split("-->")[0], c.timing.split("-->")[-1]
+        sa, sb = _ts(a), _ts(b)
+        if sa is not None and sb is not None and sb > sa and len(t) / (sb - sa) > 25:
+            fast += 1
+    if fast > len(cues) * 0.15:
+        warnings.append(f"fast to read ({fast * 100 // len(cues)}% of lines)")
+    if lang == "he":
+        foreign = sum(1 for t in texts if t and not HEBREW_RE.search(t) and LATIN_WORD_RE.search(t))
+        if foreign > len(cues) * 0.25:
+            warnings.append(f"{foreign * 100 // len(cues)}% of lines are not in Hebrew")
+    repeats = sum(1 for a, b in zip(texts, texts[1:]) if a and a == b)
+    if repeats > len(cues) * 0.2:
+        warnings.append("many repeated lines")
+    if src_type == "subtitlecat":
+        warnings.append("machine translation (SubtitleCat)")
+    return max(0, 100 - 25 * len(warnings)), warnings
+
+
+def preview_lines(text: str, ext: str, n: int = 3) -> list[str]:
+    if ext == ".srt":
+        items = [TAG_RE.sub("", " ".join(l.strip() for l in c.lines)).strip() for c in parse_srt(text)]
+    else:   # .ass/.ssa: the text is after the 9th comma of a Dialogue line
+        items = [TAG_RE.sub("", l.split(",", 9)[-1]).replace("\\N", " ").strip()
+                 for l in text.splitlines() if l.startswith("Dialogue:")]
+    return [t[:90] for t in items if t][:n]
+
+
+def action_preview(req: dict, http: Http, work_dir: Path) -> None:
+    """First lines + quality check before loading (features 14 and 6)."""
+    tok = decode_token(str(req.get("token") or ""))
+    media_uri = str(req.get("media_uri") or "")
+    text, ext, _src, src_type = fetch_subtitle(tok, http, media_uri, work_dir)
+    info = video_info(uri_to_path(media_uri) if media_uri else None)
+    score, warnings = quality_check(text, ext, str(tok.get("l") or ""), info.duration if info else None, src_type)
+    emit("PV", score, " | ".join(warnings), *preview_lines(text, ext))
+
+
+# ----------------------------------------------------------- series memory
+
+MAX_SERIES = 200
+
+
+def series_key(title: str) -> str:
+    return " ".join(title_words(title))
+
+
+def load_memory(work_dir: Path | None) -> dict:
+    if work_dir is None:
+        return {}
+    try:
+        data = json.loads((work_dir / "series.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_series(work_dir: Path, media_uri: str, tok: dict) -> None:
+    """Feature 4: remember which release group and source worked for a series."""
+    if tok.get("s") == "embedded":
+        return
+    video = uri_to_path(media_uri) if media_uri else None
+    q = parse_release_name(video.name if video else str(tok.get("n") or ""))
+    key = series_key(q.title)
+    if not (q.is_episode and key):
+        return
+    memory = load_memory(work_dir)
+    memory[key] = {"group": release_info(str(tok.get("n") or ""))["group"],
+                   "source": str(tok.get("s") or ""), "t": int(time.time())}
+    newest = sorted(memory.items(), key=lambda kv: kv[1].get("t", 0) if isinstance(kv[1], dict) else 0)
+    memory = dict(newest[-MAX_SERIES:])
+    try:
+        write_atomic(work_dir / "series.json", json.dumps(memory, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def memory_bonus(r: "Result", entry: dict | None) -> int:
+    if not isinstance(entry, dict) or r.exact:
+        return 0
+    bonus = 0
+    if entry.get("group") and release_info(r.release)["group"] == entry["group"]:
+        bonus += 8
+    if entry.get("source") and r.source == entry["source"]:
+        bonus += 4
+    return bonus
+
+
+def download_result(tok: dict, http: Http, media_uri: str, work_dir: Path,
+                    sources: dict | None = None) -> tuple[Path, str, Source | None]:
+    """Download (or extract) one result and save it next to the video.
+
+    Returns (path, note, source). The note says what SubHub fixed (frame rate)
+    and what the quality check found.
+    """
+    video = uri_to_path(media_uri) if media_uri else None
+    notes = []
+    text, ext, src, src_type = fetch_subtitle(tok, http, media_uri, work_dir, sources)
+    info = video_info(video)
     if ext == ".srt" and tok["r"].get("fps"):
-        info = video_info(video)
         factor = fps_factor(tok["r"].get("fps"), info.fps if info else None)
         if factor:
             text = scale_srt(text, factor)
-            note = f"frame rate fixed ({tok['r']['fps']:g} -> {info.fps:g} fps)"
+            notes.append(f"frame rate fixed ({tok['r']['fps']:g} -> {info.fps:g} fps)")
+    score, warnings = quality_check(text, ext, str(tok.get("l") or ""), info.duration if info else None, src_type)
+    if warnings:
+        notes.append(f"quality {score}%: " + ", ".join(warnings))
     path = write_output(text, media_uri, work_dir / "subs", ext, str(tok.get("n") or "subtitle"))
-    return path, note, src
+    return path, "; ".join(notes), src
 
 
 def action_download(req: dict, http: Http, work_dir: Path) -> None:
     tok = decode_token(str(req.get("token") or ""))
     path, note, src = download_result(tok, http, str(req.get("media_uri") or ""), work_dir)
+    remember_series(work_dir, str(req.get("media_uri") or ""), tok)
     emit("OK", path, note)
     if isinstance(src, OpenSubtitles) and src.quota:
         emit("Q", src.label, src.quota[0], src.quota[1])
@@ -2142,21 +2459,56 @@ def action_translate(req: dict, http: Http, work_dir: Path) -> None:
     translator = AnthropicTranslator(http)
     cache = cache_path(work_dir, text, target, translator.model)
     failed = 0
+    partial = cache.with_suffix(".partial.json")
     if cache.is_file():
         new_text = cache.read_text(encoding="utf-8")
     else:
-        glossary = {}
+        # Feature 10: a translation that stopped continues from where it stopped.
+        state: dict = {}
         try:
-            glossary = translator.make_glossary(["\n".join(c.lines) for c in parse_srt(text)], target)
-        except SubHubError:
-            pass  # translate without a glossary
-        glossary.update(load_glossary_file(work_dir))   # the user's names win
+            loaded = json.loads(partial.read_text(encoding="utf-8"))
+            state = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            pass
+        lines = ["\n".join(c.lines) for c in parse_srt(text)]
+        glossary = state.get("glossary") if isinstance(state.get("glossary"), dict) else None
+        if glossary is None:
+            glossary = {}
+            try:
+                glossary = translator.make_glossary(lines, target)
+            except SubHubError:
+                pass  # translate without a glossary
+        cast = state.get("cast") if isinstance(state.get("cast"), dict) else None
+        if cast is None:
+            cast = {}
+            if target in GENDERED_LANGS and hasattr(translator, "make_cast"):
+                try:
+                    cast = translator.make_cast(lines)
+                except SubHubError:
+                    pass
+        resume = state.get("done") if isinstance(state.get("done"), dict) else {}
+        use_glossary = dict(glossary)
+        use_glossary.update(load_glossary_file(work_dir))   # the user's names win
+        prefix = "continued, " if resume else ""
+
+        def save(done: dict) -> None:
+            try:
+                partial.parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(partial, json.dumps({"glossary": glossary, "cast": cast, "done": done},
+                                                 ensure_ascii=False))
+            except OSError:
+                pass
+
         new_text, failed = translate_srt(
-            text, target, translator, glossary=glossary,
-            progress=lambda d, t: write_status(work_dir, "RUNNING", f"{d * 100 // t}%"))
+            text, target, translator, glossary=use_glossary, resume=resume, save=save, cast=cast,
+            progress=lambda d, t: write_status(work_dir, "RUNNING", f"{prefix}{d * 100 // t}%"))
         if not failed:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(new_text, encoding="utf-8")
+            try:
+                partial.unlink()
+            except OSError:
+                pass
     if target in RTL_LANGS:
         new_text = rtl_fix(new_text)
     if str(req.get("dual") or "") == "1":
@@ -2331,7 +2683,12 @@ def action_update_check(req: dict, http: Http, work_dir: Path) -> None:
 def cleanup(work_dir: Path) -> None:
     """Remove old cache files and leftovers in the queue."""
     now = time.time()
-    for folder, max_age in ((work_dir / "cache", CACHE_DAYS * 86400), (work_dir / "queue", 86400)):
+    folders = [(work_dir / "cache", CACHE_DAYS * 86400), (work_dir / "queue", 86400),
+               (work_dir / "cache" / "preview", 86400)]
+    backup = work_dir / "backup"
+    if backup.is_dir():
+        folders += [(d, CACHE_DAYS * 86400) for d in backup.iterdir() if d.is_dir()]
+    for folder, max_age in folders:
         if not folder.is_dir():
             continue
         for f in folder.iterdir():
@@ -2342,10 +2699,11 @@ def cleanup(work_dir: Path) -> None:
                 pass
 
 
-ACTIONS = {"search": lambda r, h, w: action_search(r, h),
+ACTIONS = {"search": action_search, "preview": lambda r, h, w: action_preview(r, h, w),
            "download": action_download, "translate": action_translate,
            "estimate": action_estimate, "shift": action_shift, "sync": action_sync,
-           "update_check": action_update_check, "scale": action_scale, "batch": action_batch}
+           "update_check": action_update_check, "scale": action_scale, "batch": action_batch,
+           "undo": action_undo}
 
 
 def run_request(req: dict, work_dir: Path) -> bool:

@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.8.0"
+local VERSION = "0.9.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -69,6 +69,13 @@ local STR = {
     searching_bg = "Still searching in the background. Click Refresh in a few seconds.",
     nothing_pending = "Nothing is running.",
     select_first = "Select a result first.",
+    preview_btn = "Preview", undo_btn = "Previous subtitle",
+    previewing = "Reading the first lines from %s...",
+    preview = "Preview (quality %s%%%s): %s",
+    preview_ok = "", preview_warn = ", %s",
+    undoing = "Bringing back the previous subtitle...",
+    undo_done = "Previous subtitle loaded: %s. Click again to go back.",
+    osd_undo = "Previous subtitle loaded",
     downloading = "Downloading from %s...",
     download_failed = "Download failed: %s",
     saved = "Loaded %s [%s] %s  -> saved as %s",
@@ -144,6 +151,13 @@ local STR = {
     searching_bg = "החיפוש עדיין רץ ברקע. לחץ על רענון בעוד כמה שניות.",
     nothing_pending = "שום דבר לא רץ כרגע.",
     select_first = "בחר קודם תוצאה.",
+    preview_btn = "תצוגה מקדימה", undo_btn = "הכתובית הקודמת",
+    previewing = "קורא את השורות הראשונות מ-%s...",
+    preview = "תצוגה מקדימה (איכות %s%%%s): %s",
+    preview_ok = "", preview_warn = ", %s",
+    undoing = "מחזיר את הכתובית הקודמת...",
+    undo_done = "הכתובית הקודמת נטענה: %s. לחיצה נוספת מחזירה.",
+    osd_undo = "הכתובית הקודמת נטענה",
     downloading = "מוריד מ-%s...",
     download_failed = "ההורדה נכשלה: %s",
     saved = "נטען %s [%s] %s  <- נשמר בשם %s",
@@ -797,6 +811,46 @@ local function download_and_load(r, prefix)
   return path
 end
 
+-- Features 14 + 6: first lines and quality check, without loading.
+local function on_preview()
+  local r = selected_result()
+  if not r then set_status(T("select_first")) return end
+  set_status(T("previewing", r.site))
+  local records, err = call({ action = "preview", token = r.token, media_uri = current_uri() }, 60)
+  if not records then set_status(T("download_failed", tostring(err))) return end
+  for _, f in ipairs(records) do
+    if f[1] == "PV" then
+      local lines = {}
+      for i = 4, #f do if f[i] ~= "" then lines[#lines + 1] = f[i] end end
+      local warn = (f[3] and f[3] ~= "") and T("preview_warn", f[3]) or T("preview_ok")
+      set_status(T("preview", f[2] or "?", warn, table.concat(lines, "  /  ")))
+      return
+    elseif f[1] == "ERR" then
+      set_status(T("download_failed", f[2] or "")) return
+    end
+  end
+  set_status(T("download_failed", "Unknown answer from the helper"))
+end
+
+-- Feature 8: bring back the subtitle that SubHub replaced.
+local function on_undo()
+  set_status(T("undoing"))
+  local records, err = call({ action = "undo", media_uri = current_uri() }, 30)
+  if not records then set_status(tostring(err)) return end
+  for _, f in ipairs(records) do
+    if f[1] == "OK" and f[2] then
+      current_sub = f[2]
+      load_subtitle(f[2])
+      set_status(T("undo_done", basename(f[2])))
+      set_loaded(T("undo_done", basename(f[2])))
+      osd(T("osd_undo"))
+      return
+    elseif f[1] == "ERR" then
+      set_status(f[2] or "") return
+    end
+  end
+end
+
 local function on_download()
   local r = selected_result()
   if not r then set_status(T("select_first")) return end
@@ -1244,6 +1298,8 @@ local function show_dialog()
   dlg:add_button(T("speed_a"), safe(function() on_speed("25", "23.976") end), 2, 20, 1, 1)
   dlg:add_button(T("speed_b"), safe(function() on_speed("23.976", "25") end), 3, 20, 1, 1)
   w.style = dlg:add_check_box(T("style"), prefs.style, 4, 20, 1, 1)
+  dlg:add_button(T("preview_btn"), safe(on_preview), 1, 21, 1, 1)
+  dlg:add_button(T("undo_btn"), safe(on_undo), 2, 21, 1, 1)
   dlg:show()
   prefill()
 end

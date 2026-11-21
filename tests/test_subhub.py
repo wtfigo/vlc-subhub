@@ -650,6 +650,145 @@ class TranslateExtrasTests(unittest.TestCase):
             self.assertEqual((f[0], f[1], f[4]), ("EST", "2", "0"))
 
 
+def _quiet(func, *a, **kw):
+    """Run an action and return its output lines (split by tab)."""
+    buf, old = io.StringIO(), sys.stdout
+    sys.stdout = buf
+    try:
+        func(*a, **kw)
+    finally:
+        sys.stdout = old
+    return [l.split("\t") for l in buf.getvalue().splitlines() if l]
+
+
+class Features090Tests(unittest.TestCase):
+    """Features 8, 4, 10, 14, 6, 9 from Moti's list (0.9.0)."""
+
+    def test_8_backup_and_undo(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"")
+            manual = Path(d) / "Movie.he.srt"                 # a file the user put there
+            manual.write_text("manual", encoding="utf-8")
+            work = Path(d) / "data"
+            first = subhub.write_output(SRT, video.as_uri(), work / "subs", ".srt", "r")
+            self.assertFalse(manual.exists())
+            subhub.write_output(SRT.replace("Hello", "Second"), video.as_uri(), work / "subs", ".srt", "r")
+            backups = list((work / "backup").rglob("*.srt"))
+            self.assertEqual(len(backups), 2)                 # manual file + first SubHub file
+            out = _quiet(subhub.action_undo, {"media_uri": video.as_uri()}, FakeHttp({}), work)
+            self.assertEqual(out[0][0], "OK")
+            self.assertIn("Hello", first.read_text(encoding="utf-8-sig"))
+            _quiet(subhub.action_undo, {"media_uri": video.as_uri()}, FakeHttp({}), work)
+            self.assertIn("Second", first.read_text(encoding="utf-8-sig"))   # a second click toggles back
+            with tempfile.TemporaryDirectory() as e:
+                v2 = Path(e) / "Other.mkv"
+                v2.write_bytes(b"")
+                with self.assertRaisesRegex(subhub.SubHubError, "no previous subtitle"):
+                    subhub.action_undo({"media_uri": v2.as_uri()}, FakeHttp({}), Path(e) / "data")
+
+    def test_8_backup_keeps_last_ten(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"")
+            for i in range(14):
+                subhub.write_output(SRT.replace("Hello", f"V{i}"), video.as_uri(), Path(d) / "data" / "subs", ".srt", "r")
+            self.assertEqual(len(list((Path(d) / "data" / "backup").rglob("*"))) - 1, subhub.MAX_BACKUPS)
+
+    def test_4_series_memory_bonus(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            video = Path(d) / "The.Show.S01E01.1080p.WEB.h264-GOOD.mkv"
+            tok = {"s": "opensubtitles", "n": "The.Show.S01E01.1080p.WEB.h264-GOOD", "l": "he"}
+            subhub.remember_series(work, video.as_uri(), tok)
+            memory = subhub.load_memory(work)
+            self.assertEqual(memory["show"]["group"], "good")
+            q = subhub.Query(title="The Show", season=1, episode=2, languages=["he"])
+
+            class Src(subhub.Source):
+                type_ = "subtitlecat"
+                def search(self, q):
+                    return [subhub.Result("x", "he", "The.Show.S01E02.720p.HDTV-OTHER", {"i": 1}),
+                            subhub.Result("x", "he", "The.Show.S01E02.720p.HDTV-GOOD", {"i": 2})]
+            res, _ = subhub.search_all(q, {"x": Src(FakeHttp({}))}, "", memory=memory)
+            self.assertEqual([r.ref["i"] for r in res], [2, 1])
+            self.assertEqual(res[0].pct - res[1].pct, 8)
+            subhub.remember_series(work, "", {"s": "x", "n": "Movie.2020.1080p-GRP", "l": "he"})  # not a series
+            self.assertEqual(list(subhub.load_memory(work)), ["show"])
+
+    def test_6_quality_check(self):
+        good = "".join(f"{i}\n00:{i:02d}:00,000 --> 00:{i:02d}:03,000\nשלום לך {i}\n\n" for i in range(1, 60))
+        score, warn = subhub.quality_check(good, ".srt", "he", duration=3700)
+        self.assertEqual((score, warn), (100, []))
+        score, warn = subhub.quality_check(good, ".srt", "he", duration=6000)
+        self.assertTrue(any("ends at 0:59" in w for w in warn))
+        english = good.replace("שלום לך", "Hello there")
+        self.assertTrue(any("not in Hebrew" in w for w in subhub.quality_check(english, ".srt", "he")[1]))
+        fast = good.replace("שלום לך", "x" * 120)
+        self.assertTrue(any("fast to read" in w for w in subhub.quality_check(fast, ".srt", "he")[1]))
+        broken = good.replace("שלום לך", "×©×œ×•×")
+        self.assertIn("broken encoding", subhub.quality_check(broken, ".srt", "he")[1])
+        self.assertIn("machine translation (SubtitleCat)", subhub.quality_check(good, ".srt", "he", src_type="subtitlecat")[1])
+
+    def test_14_preview_then_download_uses_one_download(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"")
+            http = FakeHttp({"https://wizdom.xyz/api/files/sub/9": SRT.encode()})
+            tok = subhub.Result("wizdom", "he", "Movie", {"id": 9}).token()
+            work = Path(d) / "data"
+            out = _quiet(subhub.action_preview, {"token": tok, "media_uri": video.as_uri()}, http, work)
+            self.assertEqual(out[0][0], "PV")
+            self.assertEqual(out[0][3:], ["Hello", "Two lines"])
+            _quiet(subhub.action_download, {"token": tok, "media_uri": video.as_uri()}, http, work)
+            self.assertEqual(len(http.calls), 1)                     # no second download
+            self.assertTrue((Path(d) / "Movie.srt").is_file())
+
+    def test_10_resume_and_9_context(self):
+        srt = "".join(f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},500\nLine {i}\n\n" for i in range(1, 11))
+        calls = []
+
+        class Flaky:
+            supports_context = True
+            fail = True
+
+            def translate(self, texts, target, glossary=None, context=None, cast=None):
+                calls.append((list(texts), context, cast))
+                if self.fail and texts[0] == "Line 5":
+                    raise subhub.SubHubError("network")
+                return ["he " + t for t in texts]
+        saved = {}
+        t = Flaky()
+        _out, failed = subhub.translate_srt(srt, "he", t, batch_size=4, workers=1,
+                                            save=lambda done: saved.update(done), cast={"Anna": "f"})
+        self.assertGreater(failed, 0)
+        self.assertEqual(calls[1][1], ["Line 2", "Line 3", "Line 4"])   # 3 lines of context
+        self.assertEqual(calls[0][2], {"Anna": "f"})
+        done_before = len(saved)
+        calls.clear()
+        t.fail = False
+        out, failed = subhub.translate_srt(srt, "he", t, batch_size=4, workers=1, resume=dict(saved))
+        self.assertEqual(failed, 0)
+        sent = sum(len(c[0]) for c in calls)
+        self.assertEqual(sent, 10 - done_before)                  # only the missing lines
+        self.assertIn("he Line 1", out)
+        self.assertIn("he Line 10", out)
+
+    def test_9_prompt_has_gender_rules(self):
+        seen = {}
+
+        class H(FakeHttp):
+            def get_json(self, url, **kw):
+                seen["body"] = kw["json_body"]
+                return {"content": [{"type": "text", "text": '["א"]'}]}
+        subhub.os.environ["ANTHROPIC_API_KEY"] = "test-key-a"
+        t = subhub.AnthropicTranslator(H({}))
+        t.translate(["you"], "he", context=["Anna: hi"], cast={"Anna": "f"})
+        self.assertIn("masculine or feminine", seen["body"]["system"])
+        self.assertIn("Anna (female)", seen["body"]["system"])
+        self.assertEqual(json.loads(seen["body"]["messages"][0]["content"])["before"], ["Anna: hi"])
+
+
 class ServeTests(unittest.TestCase):
     def test_queue_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
