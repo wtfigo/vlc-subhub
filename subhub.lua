@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.7.5"
+local VERSION = "0.8.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -55,6 +55,9 @@ local STR = {
     title = "Title:", season = "Season:", episode = "Episode:", languages = "Languages:",
     imdb = "IMDb id (optional):", search = "Search", download = "Download + load",
     translate = "Translate to >>", hidehi = "Hide HI (hearing impaired) subtitles",
+    sort = "Sort: %s  >", sorted_by = "Sorted by: %s.",
+    sort_best = "best match", sort_lang = "language", sort_name = "file name match",
+    sort_newest = "newest", sort_downloads = "most downloaded", sort_source = "source",
     auto = "Auto: search + load the best match when a video opens", refresh = "Refresh",
     settings = "Settings...", close = "Close", ui = "Interface:",
     ready = "Ready. Check the title and click Search.",
@@ -127,6 +130,9 @@ local STR = {
     title = "כותרת:", season = "עונה:", episode = "פרק:", languages = "שפות:",
     imdb = "IMDb (לא חובה):", search = "חיפוש", download = "הורדה וטעינה",
     translate = "תרגום ל- >>", hidehi = "הסתר כתוביות לכבדי שמיעה (HI)",
+    sort = "מיון: %s  >", sorted_by = "ממוין לפי: %s.",
+    sort_best = "התאמה הכי טובה", sort_lang = "שפה", sort_name = "התאמה לשם הקובץ",
+    sort_newest = "החדש ביותר", sort_downloads = "הכי הרבה הורדות", sort_source = "מקור",
     auto = "אוטומטי: חיפוש וטעינה של ההתאמה הטובה כשנפתח סרט", refresh = "רענון",
     settings = "הגדרות...", close = "סגירה", ui = "שפת ממשק:",
     ready = "מוכן. בדוק את הכותרת ולחץ על חיפוש.",
@@ -205,7 +211,10 @@ local w = {}
 local results = {}
 local req_counter = 0
 local ui = "en"
-local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, style = false }
+local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, style = false, sort = 1 }
+
+-- Sort modes for the result list. The saved choice is an index: add new modes at the end.
+local SORTS = { "best", "lang", "name", "newest", "downloads", "source" }
 local embedded = {}           -- subtitle tracks inside the open video: { n, lang, text }
 local pending_search = nil    -- request id of a search that runs in the background
 local pending_confirm = nil   -- { key, path, lang, t } waiting for the second Translate click
@@ -557,6 +566,7 @@ local function load_prefs()
     if k == "langs" and LANG_SETS[n or 0] then prefs.langs = n
     elseif k == "target" and TARGETS[n or 0] then prefs.target = n
     elseif k == "ui" and UI_LANGS[n or 0] then prefs.ui = n
+    elseif k == "sort" and SORTS[n or 0] then prefs.sort = n
     elseif k == "auto" or k == "hidehi" or k == "style" then prefs[k] = (v == "1") end
   end
   f:close()
@@ -572,9 +582,9 @@ local function save_prefs()
   prefs.style = w.style:get_checked() and true or false
   local f = io.open(prefs_path(), "wb")
   if not f then return end
-  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\nstyle=%d\n", prefs.langs,
+  f:write(string.format("langs=%d\ntarget=%d\nui=%d\nauto=%d\nhidehi=%d\nstyle=%d\nsort=%d\n", prefs.langs,
                         prefs.target, prefs.ui, prefs.auto and 1 or 0, prefs.hidehi and 1 or 0,
-                        prefs.style and 1 or 0))
+                        prefs.style and 1 or 0, prefs.sort))
   f:close()
 end
 
@@ -607,18 +617,49 @@ local function fmt_count(n)
 end
 
 -- "OpenSubtitles | EN | EXACT | HI | 1.2k dl | 2026-11-15 | release"
+-- Order of the list for the chosen sort mode. "results" keeps the helper's
+-- order (best match first); the list shows a sorted copy.
+local function sorted_view()
+  local mode = SORTS[prefs.sort] or "best"
+  local rank = {}
+  for i, l in ipairs(selected_langs()) do rank[l] = i end
+  rank.en = rank.en or 50
+  local view = {}
+  for n, r in ipairs(results) do view[#view + 1] = n end
+  local function key(r)
+    if mode == "lang" then return { rank[r.lang] or 99, -r.pct }
+    elseif mode == "name" then return { -r.score, -r.pct }
+    elseif mode == "newest" then return { r.date == "" and 1 or 0, r.date, -r.pct }
+    elseif mode == "downloads" then return { -r.downloads, -r.pct }
+    elseif mode == "source" then return { r.site:lower(), -r.pct } end
+    return { -r.pct }
+  end
+  table.sort(view, function(a, b)
+    local ka, kb = key(results[a]), key(results[b])
+    for i = 1, #ka do
+      local x, y = ka[i], kb[i]
+      if x ~= y then
+        if mode == "newest" and i == 2 then return x > y end    -- later date first
+        return x < y
+      end
+    end
+    return results[a].order < results[b].order               -- stable
+  end)
+  return view
+end
+
 local function render_results()
   w.list:clear()
   local hide = w.hidehi:get_checked()
   local shown = 0
-  for n, r in ipairs(results) do
+  for _, n in ipairs(sorted_view()) do
+    local r = results[n]
     if not (hide and r.hi) then
       local wanted = false
       for _, l in ipairs(selected_langs()) do if l == r.lang then wanted = true end end
-      local parts = { r.site, r.lang == "xx" and "?" or r.lang:upper() }
+      local parts = { string.format("%3d%%", r.pct), r.site, r.lang == "xx" and "?" or r.lang:upper() }
       if not wanted then parts[#parts + 1] = "TRANSLATE" end
       if r.exact then parts[#parts + 1] = "EXACT"
-      elseif r.score >= 50 then parts[#parts + 1] = "BEST"
       elseif r.score <= -100 then parts[#parts + 1] = "OTHER EPISODE" end
       if r.hi then parts[#parts + 1] = "HI" end
       if r.downloads > 0 then parts[#parts + 1] = fmt_count(r.downloads) .. " dl" end
@@ -643,7 +684,8 @@ local function apply_search(records, prefix)
       results[#results + 1] = {
         token = f[2], source = f[3], site = trim((f[3] or ""):gsub("%s*%b()", "")),
         lang = f[4] or "", release = f[5] or "", downloads = tonumber(f[6]) or 0,
-        date = f[7] or "", hi = (f[8] == "1"), score = tonumber(f[9]) or 0, exact = (f[10] == "1") }
+        date = f[7] or "", hi = (f[8] == "1"), score = tonumber(f[9]) or 0, exact = (f[10] == "1"),
+        pct = tonumber(f[11]) or 0, order = #results + 1 }
     elseif f[1] == "C" then
       counts[#counts + 1] = f[2] .. " " .. (f[3] or "0")
     elseif f[1] == "W" then
@@ -768,7 +810,7 @@ local function best_result()
   local hide = w.hidehi:get_checked()
   for _, r in ipairs(results) do
     if r.lang == first and r.source ~= "In the video" and not (hide and r.hi)
-       and (r.exact or r.score >= 50) then return r end
+       and (r.exact or r.score >= 50 or r.pct >= 75) then return r end
   end
   return nil
 end
@@ -1097,6 +1139,20 @@ local function on_style_apply()
 end
 
 -- Refresh: show finished search results and load a finished translation.
+local function sort_label()
+  return T("sort", T("sort_" .. (SORTS[prefs.sort] or "best")))
+end
+
+-- VLC has no "changed" event for a dropdown, so the sort is a button: each click
+-- moves to the next mode and sorts the list at once.
+local function on_sort()
+  prefs.sort = (prefs.sort or 1) % #SORTS + 1
+  if w.sort then w.sort:set_text(sort_label()) end
+  save_prefs()
+  if #results > 0 then render_results() end
+  set_status(T("sorted_by", T("sort_" .. SORTS[prefs.sort])))
+end
+
 local function on_refresh()
   local texts = {}
   if pending_search then
@@ -1170,7 +1226,8 @@ local function show_dialog()
   w.target = dlg:add_dropdown(4, 4, 1, 1)
   fill_dropdown(w.target, TARGETS, prefs.target)
   w.list = dlg:add_list(1, 5, 4, 10)
-  w.hidehi = dlg:add_check_box(T("hidehi"), prefs.hidehi, 1, 15, 2, 1)
+  w.hidehi = dlg:add_check_box(T("hidehi"), prefs.hidehi, 1, 15, 1, 1)
+  w.sort = dlg:add_button(sort_label(), safe(on_sort), 2, 15, 1, 1)
   w.auto = dlg:add_check_box(T("auto"), prefs.auto, 3, 15, 2, 1)
   w.loaded = dlg:add_label(T("loaded_none"), 1, 16, 4, 1)
   w.status = dlg:add_label(T("ready"), 1, 17, 4, 1)

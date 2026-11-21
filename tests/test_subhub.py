@@ -995,6 +995,21 @@ class CoverageTests(unittest.TestCase):
         res, _ = subhub.search_all(subhub.Query(title=t, year=2026, languages=["he"]), {"x": Src(FakeHttp({}))})
         self.assertEqual(sorted(r.ref["i"] for r in res), [2, 3, 4])
 
+    def test_match_percent(self):
+        R, mp, langs = subhub.Result, subhub.match_percent, ["he", "en"]
+        self.assertEqual(mp(R("o", "en", "x", {}, exact=True), langs, True, "opensubtitles"), 100)
+        best = mp(R("w", "he", "x", {}, score=90), langs, True, "wizdom")             # 40+40+10
+        self.assertEqual(best, 90)
+        machine = mp(R("c", "he", "x", {}, score=0), langs, True, "subtitlecat")      # 40+0+4
+        self.assertEqual(machine, 44)
+        english = mp(R("o", "en", "x", {}, score=45, downloads=1000), langs, True, "opensubtitles")
+        self.assertEqual(english, 32 + 20 + 9 + 8)
+        translate = mp(R("o", "fr", "x", {}), langs, False, "opensubtitles")         # 6+20+9
+        self.assertEqual(translate, 35)
+        self.assertEqual(mp(R("o", "he", "x", {}, score=-100), langs, True, "wizdom"), 10)
+        self.assertEqual(mp(R("e", "he", "track 1", {}), langs, True, "embedded"), 92)
+        self.assertLessEqual(mp(R("w", "he", "x", {}, score=90, downloads=10**6), langs, True, "wizdom"), 99)
+
     def test_subtitlecat_reports_blocked_pages(self):
         class H(FakeHttp):
             def get_text(self, url, **kw):

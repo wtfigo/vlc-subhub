@@ -33,6 +33,7 @@ import http.client
 import http.cookiejar
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -54,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.7.5"
+VERSION = "0.8.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -262,6 +263,7 @@ class Result:
     score: int = 0        # match with the video file name (see match_score)
     by_name: bool = False  # found by a name search (the site may add other titles)
     context: str = ""     # title text from the site, used with release to check the title
+    pct: int = 0          # total match 0-100 (see match_percent)
 
     def token(self) -> str:
         payload = {"s": self.source, "l": self.lang, "n": self.release[:200], "r": self.ref}
@@ -342,6 +344,41 @@ def match_score(release: str, video_name: str) -> int:
         if a[key] and a[key] == b[key]:
             score += points
     return score
+
+
+# How much a source can be trusted (people made the subtitle, checked by votes).
+# SubtitleCat files are machine translations in most languages.
+SOURCE_TRUST = {"embedded": 12, "wizdom": 10, "ktuvit": 10, "opensubtitles": 9, "subdl": 9,
+                "podnapisi": 8, "yify": 7, "moviesubtitles": 7, "generic": 5, "subtitlecat": 4}
+
+
+def match_percent(r: "Result", languages: list[str], has_video: bool, src_type: str) -> int:
+    """Total match, 0-100%. Shown in the list and used for "best match" sort.
+
+    Made for this exact file (hash): 100.
+    Language   40: 1st wanted 40, 2nd 32, other wanted 26, English (to translate) 14, other 6.
+    File name  40: same group/source/service/resolution/codec as the video file
+                   (match_score, max 90 -> 40). No video file: 20.
+    Trust      20: source (up to 12) + downloads (up to 8).
+    Other episode: at most 10.
+    """
+    if r.exact:
+        return 100
+    if r.lang in languages:
+        lang = (40, 32)[languages.index(r.lang)] if languages.index(r.lang) < 2 else 26
+    else:
+        lang = 14 if r.lang == "en" else 6
+    if src_type == "embedded":
+        name = 40                       # it is in the video itself: the timing fits
+    elif has_video:
+        name = round(max(0, min(r.score, 90)) * 40 / 90)
+    else:
+        name = 20
+    downloads = min(8, round(3 * math.log10(r.downloads + 1))) if r.downloads > 0 else 0
+    pct = min(99, lang + name + SOURCE_TRUST.get(src_type, 5) + downloads)
+    if r.score <= -100:
+        pct = min(pct, 10)              # another episode
+    return max(1, pct)
 
 
 TITLE_STOP = {"the", "a", "an", "and", "of", "in", "on", "to", "at", "for", "with"}
@@ -1501,11 +1538,12 @@ def search_all(q: Query, sources: dict[str, Source],
     order = {lang: i for i, lang in enumerate(q.languages)}
     order.setdefault("en", len(order))      # English first among the others: easy to translate
     priority = {name: i for i, name in enumerate(sources)}  # order in Settings
+    types = {name: src.type_ for name, src in sources.items()}
     for r in results:
         r.hi = r.hi or is_hi(r.release)
         r.score = match_score(r.release, video_name or q.title)
-    results.sort(key=lambda r: (not r.exact, order.get(r.lang, 99), -r.score,
-                                priority.get(r.source, 99), -r.downloads))
+        r.pct = match_percent(r, q.languages, bool(video_name), types.get(r.source, ""))
+    results.sort(key=lambda r: (-r.pct, order.get(r.lang, 99), priority.get(r.source, 99), -r.downloads))
     seen, unique = set(), []
     for r in results:
         key = (r.source, json.dumps(r.ref, sort_keys=True))
@@ -1938,6 +1976,8 @@ def action_search(req: dict, http: Http) -> None:
     others = sorted((r for r in embedded if r.lang not in q.languages), key=lambda r: order.get(r.lang, 99))
     if wanted or any(r.lang in q.languages for r in results):
         others = []
+    for r in wanted + others:
+        r.pct = match_percent(r, q.languages, True, "embedded")
     results = sorted(wanted, key=lambda r: order.get(r.lang, 99)) + results + others
     year = f"({q.year})" if q.year else ""
     emit("INFO", " ".join(x for x in (q.title, year, episode_tag(q), q.imdb) if x))
@@ -1953,7 +1993,7 @@ def action_search(req: dict, http: Http) -> None:
         label = sources[r.source].label if r.source in sources else (
             "In the video" if r.source == "embedded" else r.source)
         emit("R", r.token(), label, r.lang, r.release, r.downloads, r.date,
-             int(r.hi), r.score, int(r.exact))
+             int(r.hi), r.score, int(r.exact), r.pct)
     if video is not None and video.parent.is_dir():
         for ext in SUB_EXTS:
             existing = video.with_suffix(ext)
