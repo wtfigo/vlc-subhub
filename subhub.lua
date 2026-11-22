@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.12.0"
+local VERSION = "0.12.1"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -546,8 +546,62 @@ local function esc(text)
 end
 
 -- SECURITY: all text is escaped first (release names come from web sites).
-local function rich(text, kind, bold)
-  local body = esc(text)
+-- VLC labels do not wrap long text: a long status line made the window wider
+-- than the screen. So SubHub breaks the text into lines itself (at spaces;
+-- very long words such as paths are cut), and keeps at most max_lines lines.
+local UTF8_CHAR = "[\1-\127\194-\244][\128-\191]*"
+
+local function ulen(s)
+  local n = 0
+  for _ in s:gmatch(UTF8_CHAR) do n = n + 1 end
+  return n
+end
+
+local function wrap_lines(text, width, max_lines)
+  local lines, cur = {}, ""
+  local function push(line)
+    lines[#lines + 1] = line
+  end
+  for word in tostring(text or ""):gmatch("%S+") do
+    -- Cut a word that is longer than a line (a path or a long release name).
+    while ulen(word) > width do
+      local head, n = "", 0
+      for ch in word:gmatch(UTF8_CHAR) do
+        if n >= width then break end
+        head, n = head .. ch, n + 1
+      end
+      if cur ~= "" then push(cur) cur = "" end
+      push(head)
+      word = word:sub(#head + 1)
+    end
+    if cur == "" then
+      cur = word
+    elseif ulen(cur) + 1 + ulen(word) <= width then
+      cur = cur .. " " .. word
+    else
+      push(cur)
+      cur = word
+    end
+  end
+  if cur ~= "" then push(cur) end
+  if #lines > max_lines then
+    local kept = {}
+    for i = 1, max_lines do kept[i] = lines[i] end
+    kept[max_lines] = kept[max_lines] .. " \226\128\166"     -- " …"
+    lines = kept
+  end
+  return lines
+end
+
+-- Characters per line: the simple window is narrower than the full one.
+local function line_width()
+  return (prefs.mode == 2) and 90 or 70
+end
+
+local function rich(text, kind, bold, max_lines)
+  local parts = {}
+  for _, line in ipairs(wrap_lines(text, line_width(), max_lines or 3)) do parts[#parts + 1] = esc(line) end
+  local body = table.concat(parts, "<br>")
   local k = KINDS[kind]
   if k then
     if bold then body = "<b>" .. body .. "</b>" end
@@ -570,7 +624,7 @@ local function status_text() return status_plain end
 local function set_loaded(text, kind)
   loaded_plain, loaded_kind = text or "", kind
   if w.loaded then
-    w.loaded:set_text(rich(loaded_plain, kind, true))
+    w.loaded:set_text(rich(loaded_plain, kind, true, 1))
     dlg:update()
   end
 end
@@ -898,7 +952,8 @@ local function download_and_load(r, prefix)
   current_sub = path
   load_subtitle(path)
   local warn = (extra or ""):find("quality") ~= nil
-  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path) .. (extra or ""), warn and "warn" or "ok")
+  -- The file name is enough here (the full path made the line very long).
+  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, basename(path)) .. (extra or ""), warn and "warn" or "ok")
   set_loaded(T("loaded", r.site, r.lang:upper(), r.release), "ok")
   osd(T("osd_loaded", r.site .. " [" .. r.lang:upper() .. "]"))
   return path
