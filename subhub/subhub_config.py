@@ -21,7 +21,17 @@ import sys
 import uuid
 from pathlib import Path
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+# SubHub.exe (PyInstaller) lives in subhub\bin\; the data stays in subhub\.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> Path:
+    if FROZEN:
+        return Path(sys.executable).resolve().parent.parent
+    return Path(__file__).resolve().parent
+
+
+SCRIPT_DIR = app_dir()
 CONFIG_PATH = SCRIPT_DIR / "services.json"
 ENV_PATH = SCRIPT_DIR / ".env"
 SECRET_FIELDS = ("password", "api_key")

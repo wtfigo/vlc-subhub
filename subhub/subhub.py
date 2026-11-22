@@ -55,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -66,7 +66,7 @@ MAX_RESULTS = 80
 MAX_LOG = 1024 * 1024              # 1 MB, then subhub.log -> subhub.log.1
 CACHE_DAYS = 120                   # translation cache files older than this are removed
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+SCRIPT_DIR = subhub_config.SCRIPT_DIR       # subhub\ (also for SubHub.exe in subhub\bin\)
 LANG_RE = re.compile(r"^[a-z]{2}(-[a-z0-9]{2,4})?$")
 IMDB_RE = re.compile(r"^tt\d{5,10}$")
 SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub")
@@ -2644,9 +2644,49 @@ def find_ffmpeg() -> str:
     return ""
 
 
+_SYNC_PY: list | None = None
+
+
+def sync_python() -> list[str] | None:
+    """The Python that runs ffsubsync.
+
+    From source: this Python. SubHub.exe has no ffsubsync inside (numpy is large),
+    so it uses an installed Python that has it: python_path.txt, then python / py.
+    """
+    global _SYNC_PY
+    if not subhub_config.FROZEN:
+        import importlib.util
+        return [sys.executable] if importlib.util.find_spec("ffsubsync") else None
+    if _SYNC_PY is not None:
+        return _SYNC_PY or None
+    candidates = []
+    saved = SCRIPT_DIR / "python_path.txt"
+    try:
+        p = saved.read_text(encoding="utf-8").strip() if saved.is_file() else ""
+        if p.lower().endswith("python.exe") and Path(p).is_file():
+            candidates.append([p])
+    except OSError:
+        pass
+    for name, extra in (("python", []), ("py", ["-3"])):
+        found = shutil.which(name)
+        if found:
+            candidates.append([found] + extra)
+    _SYNC_PY = []
+    for cand in candidates:
+        try:
+            # SECURITY: argument list, no shell.
+            r = subprocess.run(cand + ["-c", "import ffsubsync"], capture_output=True, timeout=60,
+                               creationflags=_no_window())
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0:
+            _SYNC_PY = cand
+            break
+    return _SYNC_PY or None
+
+
 def has_ffsubsync() -> bool:
-    import importlib.util
-    return importlib.util.find_spec("ffsubsync") is not None
+    return sync_python() is not None
 
 
 def action_sync(req: dict, http: Http, work_dir: Path) -> None:
@@ -2657,7 +2697,7 @@ def action_sync(req: dict, http: Http, work_dir: Path) -> None:
     if video is None or not video.is_file():
         raise SubHubError("Sync needs a local video file")
     if not has_ffsubsync():
-        raise SubHubError("ffsubsync is not installed. Run: install.ps1 -WithSync")
+        raise SubHubError("Sync needs Python with ffsubsync: python -m pip install --user ffsubsync")
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise SubHubError("ffmpeg is not installed. Run: scoop install ffmpeg")
@@ -2675,8 +2715,9 @@ def action_sync(req: dict, http: Http, work_dir: Path) -> None:
         if out.exists():
             out.unlink()
         # SECURITY: argument list, no shell. The paths come from VLC and our own folder.
-        cmd = [sys.executable, "-c", "import sys; from ffsubsync.ffsubsync import main; sys.exit(main())",
-               str(video), "-i", str(sub), "-o", str(out)]
+        cmd = (sync_python() or [sys.executable]) + [
+            "-c", "import sys; from ffsubsync.ffsubsync import main; sys.exit(main())",
+            str(video), "-i", str(sub), "-o", str(out)]
         if track is not None:
             cmd += ["--reference-stream", f"0:s:{int(track.index)}"]
         write_status(work_dir, "RUNNING", kind, name=name)
@@ -2851,8 +2892,9 @@ def _respawn(script: Path) -> None:
     """Start the new version of the helper with no console window."""
     flags = (0x08000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
     try:
-        # SECURITY: argument list, no shell. sys.executable is the running pythonw.exe.
-        subprocess.Popen([sys.executable, str(script), "--serve", "--resident"],
+        # SECURITY: argument list, no shell. sys.executable is pythonw.exe or SubHub.exe.
+        args = [sys.executable] + ([] if subhub_config.FROZEN else [str(script)]) + ["--serve", "--resident"]
+        subprocess.Popen(args,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          close_fds=True, creationflags=flags, cwd=str(script.parent))
     except OSError:
@@ -2878,7 +2920,8 @@ def serve(work_dir: Path, idle_seconds: int = 900, poll: float = 0.2, max_loops:
         return                                  # another helper runs
     alive = work_dir / "helper.alive"
     stop = queue_dir / "stop"
-    me = Path(__file__).resolve()
+    # A new version = this file changed (from source) or SubHub.exe changed.
+    me = Path(sys.executable if subhub_config.FROZEN else __file__).resolve()
     start_mtime = me.stat().st_mtime
     last_work = time.time()
     loops = 0

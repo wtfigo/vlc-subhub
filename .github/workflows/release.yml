@@ -36,4 +36,27 @@ jobs:
           name="SubHub-${GITHUB_REF_NAME#v}"
           gh release create "${GITHUB_REF_NAME}" "${name}.zip" "${name}.zip.sha256" \
             --title "SubHub ${GITHUB_REF_NAME#v}" \
-            --notes "Unzip and double-click 'Install SubHub.cmd'. Check the zip with the .sha256 file."
+            --notes "Easy way: download SubHub-Setup-${GITHUB_REF_NAME#v}.exe and run it (no Python needed). Windows may show 'Windows protected your PC' because the file is not signed yet: click More info > Run anyway. Check the files with the .sha256 files. Manual way: unzip SubHub-${GITHUB_REF_NAME#v}.zip and double-click 'Install SubHub.cmd'."
+
+  setup:
+    # Windows setup: SubHub.exe (no Python needed) inside SubHub-Setup-<version>.exe.
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build tools
+        run: |
+          python -m pip install "pyinstaller>=6,<7" cryptography
+          choco install innosetup -y --no-progress
+      - name: Build SubHub.exe, self-test, build the setup
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File installer\build.ps1 -Setup
+      - name: Add the setup to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = "${env:GITHUB_REF_NAME}".TrimStart("v")
+          gh release upload "${env:GITHUB_REF_NAME}" "build/SubHub-Setup-$ver.exe" "build/SubHub-Setup-$ver.exe.sha256" --clobber

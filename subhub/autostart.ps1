@@ -35,17 +35,26 @@ if ($Disable) {
     exit 0
 }
 
-$pyFile = Join-Path $sub "python_path.txt"
-if (-not (Test-Path $pyFile)) { throw "python_path.txt is missing. Run the SubHub installer first." }
-$py = (Get-Content $pyFile -TotalCount 1).Trim()
-$pyw = $py -replace 'python\.exe$', 'pythonw.exe'
-if (-not (Test-Path $pyw)) { throw "pythonw.exe was not found next to $py. Without it a window stays open." }
-if (-not (Test-Path $script)) { throw "subhub.py was not found in $sub" }
+# SubHub.exe (from SubHub-Setup.exe) needs no Python. Otherwise use pythonw.exe.
+$exe = Join-Path $sub "bin\SubHub.exe"
+if (Test-Path $exe) {
+    $target = $exe
+    $argList = @('--serve', '--resident')
+} else {
+    $pyFile = Join-Path $sub "python_path.txt"
+    if (-not (Test-Path $pyFile)) { throw "python_path.txt is missing. Run the SubHub installer first." }
+    $py = (Get-Content $pyFile -TotalCount 1).Trim()
+    $pyw = $py -replace 'python\.exe$', 'pythonw.exe'
+    if (-not (Test-Path $pyw)) { throw "pythonw.exe was not found next to $py. Without it a window stays open." }
+    if (-not (Test-Path $script)) { throw "subhub.py was not found in $sub" }
+    $target = $pyw
+    $argList = @('"' + $script + '"', '--serve', '--resident')
+}
 
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut($lnkPath)
-$lnk.TargetPath = $pyw
-$lnk.Arguments = '"' + $script + '" --serve --resident'
+$lnk.TargetPath = $target
+$lnk.Arguments = ($argList -join ' ')
 $lnk.WorkingDirectory = $sub
 $lnk.WindowStyle = 7
 $lnk.Description = "SubHub subtitle helper for VLC (no window)"
@@ -53,7 +62,7 @@ $lnk.Save()
 
 # Restart the helper now, in resident mode.
 Stop-Helper
-Start-Process -FilePath $pyw -ArgumentList @('"' + $script + '"', '--serve', '--resident') -WorkingDirectory $sub -WindowStyle Hidden
+Start-Process -FilePath $target -ArgumentList $argList -WorkingDirectory $sub -WindowStyle Hidden
 for ($i = 0; $i -lt 25 -and -not (Test-Path (Join-Path $data "helper.alive")); $i++) { Start-Sleep -Milliseconds 200 }
 if (Test-Path (Join-Path $data "helper.alive")) {
     Write-Host "SubHub helper: on. It starts hidden at sign-in. VLC shows no black window." -ForegroundColor Green

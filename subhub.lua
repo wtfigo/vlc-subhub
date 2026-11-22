@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.13.0"
+local VERSION = "0.14.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -425,8 +425,24 @@ end
 
 -- ------------------------------------------------- launching Python ---
 
--- Start a Python script without waiting.
+-- SubHub.exe from the installer (no Python needed): subhub\bin\SubHub.exe.
+-- Without it, SubHub runs the .py files with the installed Python.
+local function app_exe()
+  if not is_win() then return nil end
+  local p = join(ext_dir(), "bin", "SubHub.exe")
+  if file_exists(p) then return p end
+  return nil
+end
+
+-- Start a Python script (or SubHub.exe in the same mode) without waiting.
 local function launch_detached(script, extra)
+  local exe = app_exe()
+  if exe then
+    local args = extra or ""
+    if script:match("subhub_settings%.py$") then args = " --settings" end
+    os.execute('start "" ' .. quote(exe) .. args)
+    return
+  end
   local py = python_cmd()
   local args = quote(script) .. (extra or "")
   if is_win() then
@@ -440,6 +456,8 @@ end
 
 -- Old way (fallback): one process per request, with a console window.
 local function run_popen(tbl)
+  -- SubHub.exe has no console output: it answers only through the queue.
+  if app_exe() and not file_exists(script_path()) then return nil, T("no_helper") end
   tbl.work_dir = data_dir()
   req_counter = req_counter + 1
   local path = join(data_dir(), string.format("req_%d_%d.json", os.time(), req_counter))
@@ -472,7 +490,7 @@ local helper_failed = false
 
 local function ensure_helper()
   if helper_alive() then return true end
-  if helper_failed or not file_exists(script_path()) then return false end
+  if helper_failed or not (app_exe() or file_exists(script_path())) then return false end
   if not sleep_ms(1) then return false end      -- no way to wait: use run_popen
   -- Resident: the helper stays after this start, so VLC does not start it again
   -- (each start from VLC goes through cmd.exe and shows a console for a moment).
@@ -1417,7 +1435,7 @@ end
 
 local function on_settings()
   local settings = join(ext_dir(), "subhub_settings.py")
-  if not file_exists(settings) then set_status(T("no_settings"), "err") return end
+  if not (app_exe() or file_exists(settings)) then set_status(T("no_settings"), "err") return end
   launch_detached(settings, "")
   set_status(T("settings_open"))
 end

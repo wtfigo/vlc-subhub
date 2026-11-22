@@ -1050,7 +1050,7 @@ class TimingTests(unittest.TestCase):
             old_has, old_ff = subhub.has_ffsubsync, subhub.find_ffmpeg
             try:
                 subhub.has_ffsubsync = lambda: False
-                with self.assertRaisesRegex(subhub.SubHubError, "WithSync"):
+                with self.assertRaisesRegex(subhub.SubHubError, "ffsubsync"):
                     subhub.action_sync({"path": str(sub), "media_uri": video.as_uri()}, FakeHttp({}), Path(d))
                 subhub.has_ffsubsync = lambda: True
                 subhub.find_ffmpeg = lambda: ""

@@ -11,7 +11,25 @@
 | SubtitleCat | הרבה שפות | לא צריך כלום |
 | תרגום | כל שפה | מפתח Claude API |
 
-## התקנה (דאבל-קליק)
+## התקנה
+
+### הדרך הקלה: SubHub-Setup.exe (בלי Python)
+
+1. הורד את `SubHub-Setup-<גרסה>.exe` מדף ה-Releases ב-GitHub.
+2. הפעל אותו. לא צריך הרשאות admin.
+3. אם Windows מציג "Windows protected your PC": לחץ **More info** ← **Run anyway**. הקובץ עוד לא חתום דיגיטלית.
+4. בחר שפה, ולחץ Next עד Finish. אפשר לסמן:
+   - **הפעל את העוזר בכניסה ל-Windows** (מסומן כברירת מחדל): בלי חלון שחור ב-VLC.
+   - **התקן ffmpeg עם winget** (לא מסומן): לכתוביות שבתוך הסרט ולסנכרון.
+5. בסוף נפתח חלון ההגדרות. מקורות חינמיים עובדים כבר עכשיו, ומפתחות אפשר להוסיף אחר כך.
+6. הפעל מחדש את VLC ופתח **View ← SubHub - subtitle search**.
+
+- **עדכון:** מפעילים את ה-Setup החדש. המפתחות וההגדרות נשמרים.
+- **הסרה:** **Windows ← הגדרות ← אפליקציות ← SubHub for VLC**, או **Start ← SubHub ← Uninstall SubHub**. ההגדרות והמפתחות נשארים בתיקייה `subhub`, למקרה של התקנה מחדש.
+- **בדיקת הקובץ:** ליד כל קובץ ב-Release יש קובץ `.sha256`. ב-PowerShell: `Get-FileHash SubHub-Setup-<גרסה>.exe`, והערך צריך להיות זהה.
+- **סנכרון לפי הקול** עדיין צריך Python עם ffsubsync (`python -m pip install --user ffsubsync`), כי ffsubsync כבד מדי לחבילה.
+
+### הדרך הידנית: zip (עם Python)
 
 1. פתח את ה-zip של SubHub לתיקייה.
 2. לחץ פעמיים על **Install SubHub.cmd**.
@@ -19,9 +37,11 @@
 4. הפעל מחדש את VLC ופתח **View ← SubHub - subtitle search**.
 5. לחץ על **Settings...** (או **Start ← SubHub ← SubHub Settings**) והוסף את המפתחות.
 
-- **עדכון:** מריצים שוב את **Install SubHub.cmd** מהגרסה החדשה. המפתחות וההגדרות נשמרים.
-- **הסרה:** **Start ← SubHub ← Uninstall SubHub**, או **Uninstall SubHub.cmd**. המסיר שואל אם למחוק גם את המפתחות.
 - מתקדמים: `install.ps1 -WithSync` (מתקין את כלי הסנכרון בלי לשאול), `install.ps1 -Quiet` (בלי שאלות ובלי הורדות).
+
+### בנייה מקומית של ה-Setup
+
+`installer\build.ps1 -Setup` בונה את `SubHub.exe` (PyInstaller), מריץ בדיקה עצמית (`--selftest`), ובונה את `build\SubHub-Setup-<גרסה>.exe` (Inno Setup 6). צריך Python 3.12 עם `pyinstaller` ו-`cryptography`, ו-Inno Setup 6 (`winget install JRSoftware.InnoSetup`). GitHub Actions מריץ את אותו סקריפט בכל Release.
 
 ## כלי סנכרון: ffmpeg + ffsubsync (התקנה ידנית)
 
@@ -123,6 +143,13 @@
 - **בדיקת עדכון:** פעם ביום SubHub משווה את `VERSION` בתיקייה שממנה התקנת (למשל ה-clone של Git) לגרסה המותקנת.
 - **ניקוי:** הלוג מתחלף ב-1 MB, קבצי מטמון נמחקים אחרי 120 יום, ושאריות בתור נמחקות אחרי יום.
 - **GitHub Actions:** כל push מריץ את הבדיקות (Windows + Linux), בדיקת Lua כמו ב-VLC, וסריקת סודות.
+
+## חדש ב-0.14.0: התקנה בלי Python
+
+- **SubHub-Setup.exe:** מתקין רגיל (Inno Setup), למשתמש בלבד, בלי admin. בתוכו `SubHub.exe`, תוכנה אחת שמחליפה את Python: העוזר (`--serve`), חלון ההגדרות (`--settings`) ובדיקה עצמית (`--selftest`).
+- נרשם ב"אפליקציות" של Windows, יוצר קיצורי דרך ב-Start, ומפעיל את העוזר בכניסה ל-Windows.
+- **GitHub Actions:** בכל push נבנה `SubHub.exe` ועובר בדיקה עצמית ב-Windows. בכל תג `v*` ה-Setup נבנה ומצורף ל-Release.
+- התקנה קיימת עם Python ממשיכה לעבוד. כש-`subhub\bin\SubHub.exe` קיים, VLC משתמש בו.
 
 ## חדש ב-0.13.0: גיבוי, שחזור והעברה למחשב אחר
 
