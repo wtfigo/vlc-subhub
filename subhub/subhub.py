@@ -55,7 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub_config  # noqa: E402
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 USER_AGENT = f"SubHub v{VERSION}"
 TIMEOUT = 15                       # seconds, normal requests
 TRANSLATE_TIMEOUT = 120            # seconds, one translation batch
@@ -1920,7 +1920,8 @@ class AnthropicTranslator:
 def translate_srt(text: str, target: str, translator, batch_size: int = 60,
                   workers: int = 4, progress=None, glossary: dict | None = None,
                   resume: dict | None = None, save=None, cast: dict | None = None,
-                  context_lines: int = 3) -> tuple[str, int]:
+                  context_lines: int = 3, start_at: float = 0.0, window: float = 300.0,
+                  on_window=None) -> tuple[str, int]:
     """Translate an SRT text. Return (new text, number of failed cues).
 
     resume: {cue index (str): translated lines} from a run that stopped (feature 10).
@@ -1935,8 +1936,16 @@ def translate_srt(text: str, target: str, translator, batch_size: int = 60,
     for k, v in (resume or {}).items():
         if str(k).isdigit() and int(k) < len(cues) and isinstance(v, list) and all(isinstance(x, str) for x in v):
             done[str(k)] = v
-    todo = [i for i in range(len(cues)) if str(i) not in done]
+    # Grocery item 8: start where the user watches. Cues from start_at (a little
+    # before) go first, then the rest of the film, then the part already seen.
+    starts = [_ts(c.timing.split("-->")[0]) or 0.0 for c in cues]
+    begin = max(0.0, start_at - 30)
+    first = next((i for i, t in enumerate(starts) if t >= begin), len(cues))
+    order = list(range(first, len(cues))) + list(range(0, first))
+    todo = [i for i in order if str(i) not in done]
     batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
+    in_window = {i for i, t in enumerate(starts) if begin <= t <= start_at + window}
+    window_sent = False
     failed = 0
     count = len(done)
 
@@ -1977,6 +1986,13 @@ def translate_srt(text: str, target: str, translator, batch_size: int = 60,
                     done[str(i)] = t.replace("\r", "").split("\n")
                 if save:
                     save(done)
+                if on_window and not window_sent and in_window and all(str(i) in done for i in in_window) \
+                        and len(done) < len(cues):
+                    window_sent = True
+                    early = [Cue(c.index, c.timing, list(c.lines)) for c in cues]
+                    for k, lines in done.items():
+                        early[int(k)].lines = lines
+                    on_window(compose_srt(early))
             count += len(idx)
             if progress:
                 progress(count, len(cues))
@@ -2499,9 +2515,32 @@ def action_translate(req: dict, http: Http, work_dir: Path) -> None:
             except OSError:
                 pass
 
+        try:
+            position = max(0.0, min(float(req.get("position") or 0), 86400.0))
+        except (TypeError, ValueError):
+            position = 0.0
+        progress_note = {"early": ""}
+
+        def on_window(early_text: str) -> None:
+            # The next minutes are ready: VLC can show them while the rest runs.
+            out_early = work_dir / "subs" / "translation_early.srt"
+            try:
+                out_early.parent.mkdir(parents=True, exist_ok=True)
+                body = rtl_fix(early_text) if target in RTL_LANGS else early_text
+                out_early.write_bytes(body.replace("\n", "\r\n").encode("utf-8-sig"))
+                progress_note["early"] = str(out_early)
+            except OSError:
+                pass
+
+        def progress(d: int, t: int) -> None:
+            if progress_note["early"]:
+                write_status(work_dir, "PARTIAL", progress_note["early"], f"{prefix}{d * 100 // t}%")
+            else:
+                write_status(work_dir, "RUNNING", f"{prefix}{d * 100 // t}%")
+
         new_text, failed = translate_srt(
             text, target, translator, glossary=use_glossary, resume=resume, save=save, cast=cast,
-            progress=lambda d, t: write_status(work_dir, "RUNNING", f"{prefix}{d * 100 // t}%"))
+            start_at=position, on_window=on_window, progress=progress)
         if not failed:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(new_text, encoding="utf-8")
@@ -2626,22 +2665,55 @@ def action_sync(req: dict, http: Http, work_dir: Path) -> None:
     out = work_dir / "sync_out.srt"
     env_vars = dict(os.environ)
     env_vars["PATH"] = str(Path(ffmpeg).parent) + os.pathsep + env_vars.get("PATH", "")
-    # SECURITY: argument list, no shell. The paths come from VLC and our own folder.
-    cmd = [sys.executable, "-c", "import sys; from ffsubsync.ffsubsync import main; sys.exit(main())",
-           str(video), "-i", str(sub), "-o", str(out)]
     flags = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=900, env=env_vars,
-                              creationflags=flags)
-    except subprocess.TimeoutExpired:
-        raise SubHubError("Sync took more than 15 minutes and was stopped") from None
-    if proc.returncode != 0 or not out.is_file():
-        log_error(work_dir, RuntimeError(proc.stderr.decode("utf-8", "replace")[-500:]))
+    # Grocery item 9: a text subtitle inside the video is a better and faster
+    # reference than the audio. Try it first, then the audio.
+    ref = reference_track(video_info(video))
+    attempts = ([("subtitle", ref)] if ref is not None else []) + [("audio", None)]
+    used, last_err = None, ""
+    for kind, track in attempts:
+        if out.exists():
+            out.unlink()
+        # SECURITY: argument list, no shell. The paths come from VLC and our own folder.
+        cmd = [sys.executable, "-c", "import sys; from ffsubsync.ffsubsync import main; sys.exit(main())",
+               str(video), "-i", str(sub), "-o", str(out)]
+        if track is not None:
+            cmd += ["--reference-stream", f"0:s:{int(track.index)}"]
+        write_status(work_dir, "RUNNING", kind, name=name)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=900, env=env_vars,
+                                  creationflags=flags)
+        except subprocess.TimeoutExpired:
+            last_err = "timeout"
+            continue
+        if proc.returncode == 0 and out.is_file():
+            used = (kind, track)
+            break
+        last_err = proc.stderr.decode("utf-8", "replace")[-500:]
+    if used is None:
+        log_error(work_dir, RuntimeError(last_err))
         raise SubHubError("ffsubsync could not sync this subtitle (see subhub.log)")
     overwrite_text(sub, out.read_text(encoding="utf-8-sig", errors="replace"))
     out.unlink()
-    write_status(work_dir, "DONE", sub, "", name=name)
-    emit("OK", sub)
+    kind, track = used
+    note = (f"subtitle track {track.index + 1}" + (f" ({track.lang})" if track.lang else "")) \
+        if kind == "subtitle" else "audio"
+    write_status(work_dir, "DONE", sub, note, name=name)
+    emit("OK", sub, note)
+
+
+def reference_track(info: "VideoInfo | None") -> "SubTrack | None":
+    """The best embedded text subtitle to sync against: English first, not forced.
+
+    Any language works for timing, but forced tracks have only a few lines.
+    """
+    if not info:
+        return None
+    tracks = [t for t in info.subs if t.is_text and not t.forced]
+    if not tracks:
+        return None
+    tracks.sort(key=lambda t: (t.lang != "en", "sdh" in t.name.lower(), not t.default))
+    return tracks[0]
 
 
 # ------------------------------------------------------------- update check

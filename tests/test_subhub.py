@@ -789,6 +789,102 @@ class Features090Tests(unittest.TestCase):
         self.assertEqual(json.loads(seen["body"]["messages"][0]["content"])["before"], ["Anna: hi"])
 
 
+class Grocery011Tests(unittest.TestCase):
+    """Grocery list items 8 (translate from the play position) and 9 (sync to a track)."""
+
+    SRT20 = "".join(f"{i + 1}\n00:{(i * 30) // 60:02d}:{(i * 30) % 60:02d},000 --> "
+                    f"00:{(i * 30) // 60:02d}:{(i * 30) % 60:02d},900\nLine {i}\n\n" for i in range(40))
+
+    def test_8_order_starts_at_position_and_early_part(self):
+        sent, early = [], []
+
+        class T:
+            def translate(self, texts, target, glossary=None):
+                sent.append(list(texts))
+                return ["he " + t for t in texts]
+        # 40 cues, one every 30 s (0:00 ... 19:30). Position 10:00 -> start at 9:30.
+        out, failed = subhub.translate_srt(self.SRT20, "he", T(), batch_size=5, workers=1,
+                                           start_at=600, window=300, on_window=early.append)
+        self.assertEqual(failed, 0)
+        self.assertEqual(sent[0][0], "Line 19")             # 9:30 first
+        self.assertEqual(sent[-1][-1], "Line 18")           # the part already seen comes last
+        self.assertEqual(len(early), 1)
+        cues = subhub.parse_srt(early[0])
+        self.assertEqual(cues[20].lines, ["he Line 20"])    # 10:00 is translated
+        self.assertEqual(cues[0].lines, ["Line 0"])          # 0:00 not yet
+        self.assertIn("he Line 0", out)
+
+    def test_8_translate_action_writes_partial_status(self):
+        states = []
+        old = subhub.write_status
+
+        class Fake:
+            model = "fake"
+            def __init__(self, http): pass
+            def make_glossary(self, texts, target): return {}
+            def translate(self, texts, target, glossary=None): return ["he " + t for t in texts]
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "Movie.mkv"
+            video.write_bytes(b"")
+            src = Path(d) / "Movie.srt"
+            long = "".join(f"{i + 1}\n{i * 30 // 3600:02d}:{i * 30 % 3600 // 60:02d}:{i * 30 % 60:02d},000 --> "
+                           f"{i * 30 // 3600:02d}:{i * 30 % 3600 // 60:02d}:{i * 30 % 60:02d},900\nLine {i}\n\n"
+                           for i in range(200))                 # 200 cues, 100 minutes: 4 batches of 60
+            src.write_text(long, encoding="utf-8")
+            subhub.write_status = lambda w, state, *a, **k: states.append((state, a))
+            old_cls, subhub.AnthropicTranslator = subhub.AnthropicTranslator, Fake
+            try:
+                _quiet(subhub.action_translate, {"path": str(src), "target": "he", "media_uri": video.as_uri(),
+                                                 "position": "300"}, FakeHttp({}), Path(d) / "data")
+            finally:
+                subhub.write_status, subhub.AnthropicTranslator = old, old_cls
+            partial = [a for s_, a in states if s_ == "PARTIAL"]
+            self.assertTrue(partial)
+            early = Path(partial[0][0])
+            self.assertTrue(early.is_file())
+            self.assertIn("\u200fhe Line 10\u200f", early.read_text(encoding="utf-8-sig"))
+            self.assertEqual(states[-1][0], "DONE")
+
+    def test_9_reference_track_choice(self):
+        T = subhub.SubTrack
+        info = subhub.VideoInfo(subs=[T(0, "fr", "S_TEXT/UTF8"), T(1, "en", "S_TEXT/UTF8", "English SDH"),
+                                      T(2, "en", "S_TEXT/UTF8", "English"), T(3, "en", "S_HDMV/PGS"),
+                                      T(4, "en", "S_TEXT/UTF8", forced=True)])
+        self.assertEqual(subhub.reference_track(info).index, 2)
+        self.assertEqual(subhub.reference_track(subhub.VideoInfo(subs=[T(0, "fr", "S_TEXT/UTF8")])).index, 0)
+        self.assertIsNone(subhub.reference_track(subhub.VideoInfo(subs=[T(0, "en", "S_HDMV/PGS")])))
+        self.assertIsNone(subhub.reference_track(None))
+
+    def test_9_sync_tries_track_then_audio(self):
+        cmds = []
+
+        class Proc:
+            def __init__(self, rc): self.returncode, self.stderr = rc, b"err"
+        def fake_run(cmd, **kw):
+            cmds.append(cmd)
+            if "--reference-stream" in cmd:
+                return Proc(1)                               # the track does not work
+            Path(cmd[cmd.index("-o") + 1]).write_text("1\n00:00:01,000 --> 00:00:02,000\nX\n", encoding="utf-8")
+            return Proc(0)
+        saved = (subhub.subprocess.run, subhub.has_ffsubsync, subhub.find_ffmpeg, subhub.video_info)
+        subhub.subprocess.run = fake_run
+        subhub.has_ffsubsync = lambda: True
+        subhub.find_ffmpeg = lambda: "/usr/bin/ffmpeg"
+        subhub.video_info = lambda v: subhub.VideoInfo(subs=[subhub.SubTrack(1, "en", "S_TEXT/UTF8")])
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                video = Path(d) / "Movie.mkv"
+                video.write_bytes(b"x")
+                sub = Path(d) / "Movie.srt"
+                sub.write_text(SRT, encoding="utf-8")
+                out = _quiet(subhub.action_sync, {"path": str(sub), "media_uri": video.as_uri()}, FakeHttp({}), Path(d))
+        finally:
+            subhub.subprocess.run, subhub.has_ffsubsync, subhub.find_ffmpeg, subhub.video_info = saved
+        self.assertEqual(cmds[0][-2:], ["--reference-stream", "0:s:1"])
+        self.assertNotIn("--reference-stream", cmds[1])
+        self.assertEqual(out[0][2], "audio")
+
+
 class ServeTests(unittest.TestCase):
     def test_queue_round_trip(self):
         with tempfile.TemporaryDirectory() as d:

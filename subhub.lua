@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.10.0"
+local VERSION = "0.11.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -119,8 +119,12 @@ local STR = {
     shifted = "Moved the subtitle by %+.1f s and saved it.",
     sync_started = "Syncing the subtitle to the audio in the background (can take a few minutes). Click Refresh.",
     sync_starting = "Sync is starting... Click Refresh again in a few seconds.",
-    sync_running = "Syncing to the audio... Click Refresh again later.",
-    sync_done = "Synced to the audio and loaded: %s",
+    sync_running = "Syncing... Click Refresh again later.",
+    sync_running_sub = "Syncing to the subtitle inside the video (fast)... Click Refresh again in a moment.",
+    sync_running_audio = "Syncing to the audio... Click Refresh again later.",
+    sync_done = "Synced to the %s and loaded: %s",
+    sync_audio = "audio", sync_track = "subtitle track",
+    tr_partial = "The next minutes are translated and loaded. The rest continues (%s). Click Refresh later.",
     sync_failed = "Sync failed: %s",
     update = "New version %s is ready%s. Run install.ps1 to update.",
     update_in = " in %s",
@@ -140,7 +144,7 @@ local STR = {
     style_off = "Readable style is off. VLC's own style returns with the next video.",
     osd_loaded = "Subtitle loaded: %s",
     osd_translated = "Translation loaded",
-    osd_synced = "Subtitle synced to the audio",
+    osd_synced = "Subtitle synced",
   },
   he = {
     title = "כותרת:", season = "עונה:", episode = "פרק:", languages = "שפות:",
@@ -210,8 +214,12 @@ local STR = {
     shifted = "הכתובית זזה ב-%+.1f שנ' ונשמרה.",
     sync_started = "מסנכרן את הכתובית לקול ברקע (יכול לקחת כמה דקות). לחץ על רענון.",
     sync_starting = "הסנכרון מתחיל... לחץ שוב על רענון בעוד כמה שניות.",
-    sync_running = "מסנכרן לקול... לחץ שוב על רענון אחר כך.",
-    sync_done = "סונכרן לקול ונטען: %s",
+    sync_running = "מסנכרן... לחץ שוב על רענון אחר כך.",
+    sync_running_sub = "מסנכרן לפי הכתובית שבתוך הסרט (מהיר)... לחץ שוב על רענון עוד רגע.",
+    sync_running_audio = "מסנכרן לקול... לחץ שוב על רענון אחר כך.",
+    sync_done = "סונכרן לפי %s ונטען: %s",
+    sync_audio = "הקול", sync_track = "רצועת כתוביות",
+    tr_partial = "הדקות הקרובות תורגמו ונטענו. השאר ממשיך (%s). לחץ על רענון אחר כך.",
     sync_failed = "הסנכרון נכשל: %s",
     update = "גרסה חדשה %s מוכנה%s. הרץ את install.ps1 כדי לעדכן.",
     update_in = " ב-%s",
@@ -231,7 +239,7 @@ local STR = {
     style_off = "הסגנון הקריא כבוי. הסגנון של VLC יחזור בסרט הבא.",
     osd_loaded = "כתובית נטענה: %s",
     osd_translated = "התרגום נטען",
-    osd_synced = "הכתובית סונכרנה לקול",
+    osd_synced = "הכתובית סונכרנה",
   },
 }
 
@@ -938,12 +946,25 @@ end
 
 -- ---------------------------------------------------------- translation ---
 
+-- Grocery item 8: where the user watches now, in seconds (VLC 3: "time" is in microseconds).
+local early_loaded = nil
+
+local function play_position()
+  local inp = vlc.object and vlc.object.input and vlc.object.input()
+  if not (inp and pcall) then return 0 end
+  local ok, v = pcall(vlc.var.get, inp, "time")
+  if ok and type(v) == "number" and v > 0 then return v / 1000000 end
+  return 0
+end
+
 local function start_translation(path, target)
   -- Lua writes STARTING first. Python replaces it with RUNNING / DONE / ERROR.
   local f = io.open(status_file(), "wb")
   if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
   local req = { action = "translate", path = path, target = target[2],
-                dual = target[4] and "1" or "0", media_uri = current_uri() }
+                dual = target[4] and "1" or "0", media_uri = current_uri(),
+                position = string.format("%.1f", play_position()) }
+  early_loaded = nil
   if ensure_helper() then
     local id, err = submit(req)
     if not id then set_status(err) return end
@@ -1024,7 +1045,16 @@ local function check_translation()
     return T("tr_starting")
   elseif s[1] == "RUNNING" then
     return T("tr_running", s[2] or "")
+  elseif s[1] == "PARTIAL" then
+    -- The minutes after the current position are ready: show them now.
+    if s[2] and s[2] ~= "" and early_loaded ~= s[2] then
+      early_loaded = s[2]
+      load_subtitle(s[2])
+      osd(T("osd_translated"))
+    end
+    return T("tr_partial", s[3] or "")
   elseif s[1] == "DONE" then
+    early_loaded = nil
     load_subtitle(s[2])
     current_sub = s[2]
     os.remove(status_file())
@@ -1128,6 +1158,8 @@ local function check_sync()
     if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
     return T("sync_starting")
   elseif s[1] == "RUNNING" then
+    if s[2] == "subtitle" then return T("sync_running_sub") end
+    if s[2] == "audio" then return T("sync_running_audio") end
     return T("sync_running")
   elseif s[1] == "DONE" then
     os.remove(sync_file())
@@ -1135,7 +1167,11 @@ local function check_sync()
     load_subtitle(s[2])
     current_sub = s[2]
     osd(T("osd_synced"))
-    return T("sync_done", basename(s[2]))
+    -- s[3]: "audio" or "subtitle track N (en)" (grocery item 9)
+    local how = s[3] or ""
+    if how == "" or how == "audio" then how = T("sync_audio")
+    else how = how:gsub("^subtitle track", T("sync_track")) end
+    return T("sync_done", how, basename(s[2]))
   elseif s[1] == "ERROR" then
     os.remove(sync_file())
     return T("sync_failed", s[2] or "")
