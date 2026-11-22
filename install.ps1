@@ -102,7 +102,7 @@ if (Test-Path $alive) {
 
 # 5. Copy -------------------------------------------------------------------
 Copy-Item (Join-Path $src "subhub.lua") $dest -Force
-foreach ($f in "subhub.py", "subhub_config.py", "subhub_settings.py") {
+foreach ($f in "subhub.py", "subhub_config.py", "subhub_settings.py", "subhub_backup.py") {
     Copy-Item (Join-Path $src "subhub\$f") $sub -Force
 }
 Copy-Item (Join-Path $src "VERSION") $sub -Force
@@ -131,6 +131,18 @@ if ($ffmpeg -and $hasFfs) {
     Ok "Done. Restart VLC so that it sees the new PATH."
 } else {
     Ok "Skipped. 'Sync to audio' will tell you what is missing. Run the installer again with -WithSync later."
+}
+
+# 6b. Optional: backup with keys ------------------------------------------
+if ($py) {
+    $hasCrypto = ((& $py -c "import importlib.util as u; print(u.find_spec('cryptography') is not None)" 2>$null) -eq "True")
+    if ($hasCrypto) {
+        Ok "cryptography is installed (Settings > Backup with keys)"
+    } elseif ($WithSync -or (Ask "Install 'cryptography' for Settings > Backup with keys (about 4 MB)?")) {
+        & $py -m pip install --user --upgrade cryptography
+    } else {
+        Ok "Skipped. Settings > Backup offers to install it when needed."
+    }
 }
 
 # 7. Start menu shortcuts ---------------------------------------------------

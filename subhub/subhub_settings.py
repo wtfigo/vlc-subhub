@@ -21,9 +21,83 @@ from tkinter import filedialog, messagebox, ttk
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subhub  # noqa: E402
+import subhub_backup as backupmod  # noqa: E402
 import subhub_config as cfgmod  # noqa: E402
 
 TYPE_BY_LABEL = {v["label"]: k for k, v in cfgmod.TYPES.items()}
+
+
+class PasswordDialog(tk.Toplevel):
+    """Ask for the backup password. confirm=True: type it twice (new backup)."""
+
+    def __init__(self, master, title: str, text: str, confirm: bool):
+        super().__init__(master)
+        self.title(title)
+        self.transient(master)
+        self.resizable(False, False)
+        self.result: str | None = None
+        frm = ttk.Frame(self, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=text, wraplength=380, justify="left").grid(row=0, column=0, columnspan=2, sticky="w")
+        self.pw1 = tk.StringVar()
+        self.pw2 = tk.StringVar()
+        ttk.Label(frm, text="Password:").grid(row=1, column=0, sticky="w", pady=(10, 2))
+        e1 = ttk.Entry(frm, textvariable=self.pw1, show="*", width=32)
+        e1.grid(row=1, column=1, sticky="we", pady=(10, 2))
+        self.confirm = confirm
+        if confirm:
+            ttk.Label(frm, text="Type it again:").grid(row=2, column=0, sticky="w", pady=2)
+            ttk.Entry(frm, textvariable=self.pw2, show="*", width=32).grid(row=2, column=1, sticky="we", pady=2)
+        self.msg = ttk.Label(frm, text="", foreground="#b42318")
+        self.msg.grid(row=3, column=0, columnspan=2, sticky="w")
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(btns, text="OK", command=self.ok).pack(side="left", padx=4)
+        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda e: self.ok())
+        self.bind("<Escape>", lambda e: self.destroy())
+        e1.focus_set()
+        self.grab_set()
+
+    def ok(self):
+        pw = self.pw1.get()
+        if len(pw) < backupmod.MIN_PASSWORD:
+            self.msg.config(text=f"At least {backupmod.MIN_PASSWORD} characters.")
+            return
+        if self.confirm and pw != self.pw2.get():
+            self.msg.config(text="The two passwords are not the same.")
+            return
+        self.result = pw
+        self.destroy()
+
+
+def install_cryptography(master) -> bool:
+    """Backup with keys needs the 'cryptography' package. Ask, then pip install it."""
+    if backupmod.crypto_available():
+        return True
+    if not messagebox.askyesno(
+            "SubHub", "A backup with keys needs the Python package 'cryptography' (about 4 MB, "
+            "from PyPI, for your user only).\n\nInstall it now?", parent=master):
+        return False
+    import importlib
+    import site
+    import subprocess
+    flags = 0x08000000 if sys.platform == "win32" else 0      # CREATE_NO_WINDOW
+    try:
+        # SECURITY: argument list, no shell; the official package index only.
+        proc = subprocess.run([sys.executable, "-m", "pip", "install", "--user", "--upgrade", "cryptography"],
+                              capture_output=True, timeout=300, creationflags=flags)
+    except (OSError, subprocess.TimeoutExpired):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        messagebox.showerror("SubHub", "Could not install 'cryptography'. In PowerShell run:\n\n"
+                             "python -m pip install --user cryptography", parent=master)
+        return False
+    user_site = site.getusersitepackages()
+    if user_site not in sys.path:
+        sys.path.append(user_site)
+    importlib.invalidate_caches()
+    return backupmod.crypto_available()
 
 
 def run_test_async(root: tk.Misc, svc: dict, done) -> None:
@@ -348,7 +422,8 @@ class SettingsApp(ttk.Frame):
                           (None, None), ("Move up", lambda: self.move(-1)),
                           ("Move down", lambda: self.move(1)), (None, None),
                           ("On / Off", self.toggle), ("Test", self.test), (None, None),
-                          ("Export...", self.export), ("Import...", self.import_)):
+                          ("Export...", self.export), ("Import...", self.import_), (None, None),
+                          ("Backup...", self.backup), ("Restore...", self.restore)):
             if text is None:
                 ttk.Separator(side).pack(fill="x", pady=6)
             else:
@@ -485,6 +560,85 @@ class SettingsApp(ttk.Frame):
         if problems:
             note += " Notes: " + "; ".join(problems[:3])
         self.mark_dirty(note)
+
+    # ---- backup and restore (all settings, optional keys with a password) ----
+    def backup(self):
+        ans = messagebox.askyesnocancel(
+            "SubHub backup", "Include the passwords and API keys?\n\n"
+            "Yes: they are encrypted with a password that you choose. Use this to move SubHub to "
+            "another computer.\nNo: settings only; type the keys again on the other computer.",
+            parent=self.master)
+        if ans is None:
+            return
+        password = None
+        if ans:
+            if not install_cryptography(self.master):
+                return
+            dlg = PasswordDialog(self.master, "Backup password",
+                                 "Choose a password for the keys in the backup. Keep it: without it the "
+                                 "keys cannot be restored. SubHub does not save it.", confirm=True)
+            self.master.wait_window(dlg)
+            if dlg.result is None:
+                return
+            password = dlg.result
+        import time as _time
+        path = filedialog.asksaveasfilename(
+            parent=self.master, title="Save SubHub backup", defaultextension=".subhub",
+            initialfile=f"SubHub-backup-{_time.strftime('%Y-%m-%d')}.subhub",
+            filetypes=[("SubHub backup", "*.subhub")])
+        if not path:
+            return
+        try:
+            data = backupmod.make_backup(self.cfg, cfgmod.SCRIPT_DIR / "data", password, subhub.VERSION)
+            Path(path).write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        except (backupmod.BackupError, cfgmod.ConfigError, OSError) as e:
+            messagebox.showerror("SubHub", f"Could not make the backup: {e}", parent=self.master)
+            return
+        finally:
+            password = None
+        keys = f", {data.get('secret_count', 0)} keys (encrypted)" if ans else ", without keys"
+        self.status.config(text=f"Backup saved: {Path(path).name}{keys}.")
+
+    def restore(self):
+        path = filedialog.askopenfilename(parent=self.master, title="Restore SubHub backup",
+                                          filetypes=[("SubHub backup", "*.subhub"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            data = backupmod.read_backup(Path(path))
+        except backupmod.BackupError as e:
+            messagebox.showerror("SubHub", str(e), parent=self.master)
+            return
+        password = None
+        if backupmod.has_keys(data):
+            if not install_cryptography(self.master):
+                if not messagebox.askyesno("SubHub", "Restore without the keys?", parent=self.master):
+                    return
+            else:
+                dlg = PasswordDialog(self.master, "Backup password",
+                                     f"This backup ({data.get('created', '?')}) has encrypted keys. "
+                                     "Type its password. Cancel = restore without the keys.", confirm=False)
+                self.master.wait_window(dlg)
+                password = dlg.result
+        n = len(data["settings"].get("services") or [])
+        if not messagebox.askyesno(
+                "SubHub restore", f"Restore {n} services, preferences, glossary and series memory "
+                f"from {Path(path).name}?\n\nThe current settings are copied first to "
+                "data\\settings_backup.", parent=self.master):
+            return
+        try:
+            snap = backupmod.snapshot(cfgmod.SCRIPT_DIR / "data", cfgmod.CONFIG_PATH)
+            new_cfg, notes = backupmod.restore(self.cfg, data, cfgmod.SCRIPT_DIR / "data", password)
+        except (backupmod.BackupError, cfgmod.ConfigError, OSError) as e:
+            messagebox.showerror("SubHub", f"Could not restore: {e}", parent=self.master)
+            return
+        finally:
+            password = None
+        self.cfg = new_cfg
+        self.refresh()
+        if self.save():
+            self.status.config(text="Restored: " + "; ".join(notes) + f". Old settings: {snap.name}. "
+                               "Close and open the SubHub window in VLC.")
 
     def save(self) -> bool:
         problems = []

@@ -2,6 +2,7 @@
 
 All network calls are replaced by a fake HTTP client. Test data is invented.
 """
+import base64
 import io
 import os
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "subhub"))
 import subhub  # noqa: E402
 import subhub_config  # noqa: E402
+import subhub_backup  # noqa: E402
 
 
 class FakeProtector:
@@ -883,6 +885,92 @@ class Grocery011Tests(unittest.TestCase):
         self.assertEqual(cmds[0][-2:], ["--reference-stream", "0:s:1"])
         self.assertNotIn("--reference-stream", cmds[1])
         self.assertEqual(out[0][2], "audio")
+
+
+@unittest.skipUnless(subhub_backup.crypto_available(), "needs the cryptography package")
+class BackupTests(unittest.TestCase):
+    """Backup and restore of all settings, keys encrypted with a password."""
+
+    def _setup(self, d):
+        data = Path(d) / "data"
+        data.mkdir()
+        (data / "prefs.txt").write_text("langs=1\nmode=2\n", encoding="utf-8")
+        (data / "glossary.txt").write_text("Joe = יוסי\n", encoding="utf-8")
+        (data / "series.json").write_text('{"show": {"group": "good"}}', encoding="utf-8")
+        a = subhub_config.new_service("opensubtitles")
+        subhub_config.set_secret(a, "api_key", "os-key-123")
+        b = subhub_config.new_service("anthropic")
+        subhub_config.set_secret(b, "api_key", "sk-test-abc")
+        return data, cfg_with(a, b)
+
+    def test_round_trip_with_keys(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
+            data, cfg = self._setup(d)
+            box = subhub_backup.make_backup(cfg, data, "correct horse", "0.13.0")
+            text = json.dumps(box)
+            self.assertNotIn("os-key-123", text)               # keys are encrypted
+            self.assertNotIn("sk-test-abc", text)
+            self.assertEqual(box["secret_count"], 2)
+            # Another computer: empty settings.
+            new_data = Path(e) / "data"
+            path = Path(e) / "b.subhub"
+            path.write_text(text, encoding="utf-8")
+            loaded = subhub_backup.read_backup(path)
+            new_cfg, notes = subhub_backup.restore(cfg_with(), loaded, new_data, "correct horse")
+            keys = {s["type"]: subhub_config.get_secret(s, "api_key") for s in new_cfg["services"]}
+            self.assertEqual(keys, {"opensubtitles": "os-key-123", "anthropic": "sk-test-abc"})
+            self.assertEqual((new_data / "glossary.txt").read_text(encoding="utf-8"), "Joe = יוסי\n")
+            self.assertIn("mode=2", (new_data / "prefs.txt").read_text(encoding="utf-8"))
+            self.assertTrue(any("2 keys restored" in n for n in notes))
+
+    def test_wrong_password_and_tampering(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, cfg = self._setup(d)
+            box = subhub_backup.make_backup(cfg, data, "correct horse")
+            with self.assertRaisesRegex(subhub_backup.BackupError, "Wrong password"):
+                subhub_backup.restore(cfg_with(), box, data, "wrong password")
+            bad = json.loads(json.dumps(box))
+            raw = bytearray(base64.b64decode(bad["secrets"]["data"]))
+            raw[0] ^= 1
+            bad["secrets"]["data"] = base64.b64encode(bytes(raw)).decode()
+            with self.assertRaisesRegex(subhub_backup.BackupError, "Wrong password"):
+                subhub_backup.restore(cfg_with(), bad, data, "correct horse")
+            weak = json.loads(json.dumps(box))
+            weak["secrets"]["n"] = 2                            # a cheap key: refused
+            with self.assertRaisesRegex(subhub_backup.BackupError, "unsafe"):
+                subhub_backup.restore(cfg_with(), weak, data, "correct horse")
+            with self.assertRaisesRegex(subhub_backup.BackupError, "at least 8"):
+                subhub_backup.make_backup(cfg, data, "short")
+
+    def test_without_keys_and_file_rules(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, cfg = self._setup(d)
+            box = subhub_backup.make_backup(cfg, data, None)
+            self.assertIsNone(box["secrets"])
+            new_cfg, _ = subhub_backup.restore(cfg_with(), box, Path(d) / "other", None)
+            self.assertTrue(all(not s.get("secrets") for s in new_cfg["services"]))
+            evil = json.loads(json.dumps(box))
+            evil["files"]["../../evil.txt"] = "x"
+            with self.assertRaisesRegex(subhub_backup.BackupError, "does not accept"):
+                subhub_backup.restore(cfg_with(), evil, data, None)
+            self.assertFalse((Path(d) / "evil.txt").exists())
+            bad_prefs = json.loads(json.dumps(box))
+            bad_prefs["files"]["prefs.txt"] = "langs=1; rm -rf\n"
+            with self.assertRaises(subhub_backup.BackupError):
+                subhub_backup.restore(cfg_with(), bad_prefs, data, None)
+
+    def test_snapshot_keeps_five(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, cfg = self._setup(d)
+            conf = Path(d) / "services.json"
+            conf.write_text("{}", encoding="utf-8")
+            root = data / "settings_backup"
+            for i in range(7):
+                (root / f"2026010{i}-000000").mkdir(parents=True)
+            snap = subhub_backup.snapshot(data, conf)
+            self.assertTrue((snap / "services.json").is_file())
+            self.assertTrue((snap / "prefs.txt").is_file())
+            self.assertEqual(len([x for x in root.iterdir() if x.is_dir()]), 5)
 
 
 class ServeTests(unittest.TestCase):
