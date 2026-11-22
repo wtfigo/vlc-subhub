@@ -24,7 +24,7 @@
    prevents command injection.
 --]]
 
-local VERSION = "0.11.0"
+local VERSION = "0.12.0"
 
 -- { English label, languages, Hebrew label }
 local LANG_SETS = {
@@ -76,6 +76,7 @@ local STR = {
     simple_exists = "A subtitle is already next to the video (VLC loaded it). Click Find and load again for a new one.",
     simple_inside = "The video already has a %s subtitle (track %s): choose it in Subtitle > Sub Track. Click Find and load again to download anyway.",
     simple_loaded = "%s   (%d of %d. Not right? Click Next.)",
+    simple_loaded_last = "%s   (%d of %d)",
     simple_none = "No subtitle found. Click More... to check the title, season and episode.",
     simple_no_lang = "No %s subtitle. The best one is %s from %s: click Translate to %s (about 1 cent).",
     simple_no_next = "No more results. Click More... to see the full list.",
@@ -171,6 +172,7 @@ local STR = {
     simple_exists = "כבר יש כתובית ליד הסרט (VLC טען אותה). לחץ שוב על מצא וטען כדי לקבל חדשה.",
     simple_inside = "בסרט כבר יש כתובית ב%s (רצועה %s): בחר אותה ב-Subtitle > Sub Track. לחץ שוב על מצא וטען כדי להוריד בכל זאת.",
     simple_loaded = "%s   (%d מתוך %d. לא מתאים? לחץ על הבאה.)",
+    simple_loaded_last = "%s   (%d מתוך %d)",
     simple_none = "לא נמצאה כתובית. לחץ על עוד... כדי לבדוק את השם, העונה והפרק.",
     simple_no_lang = "אין כתובית ב%s. הכי טובה: %s מ-%s. לחץ על תרגם ל%s (בערך סנט).",
     simple_no_next = "אין עוד תוצאות. לחץ על עוד... כדי לראות את כל הרשימה.",
@@ -257,6 +259,13 @@ local prefs = { langs = 1, target = 1, auto = false, hidehi = false, ui = 1, sty
 -- Simple window state (stage 5 of the UX review).
 local guessed = { season = "", episode = "" }   -- from the video name; the simple window has no fields
 local simple = { cand = {}, pos = 0, pick = nil, ack_uri = nil }
+
+-- "Next step" mark on buttons (Unicode works on VLC buttons: checked live).
+local MARK = "\226\150\182  "            -- "▶  "
+local STAR = "\226\152\133 "             -- "★ "
+-- Buttons that appear only when they are useful (dlg:del_widget works: checked live).
+local slots = {}
+local slot_set                              -- defined after safe()
 
 -- Sort modes for the result list. The saved choice is an index: add new modes at the end.
 local SORTS = { "best", "lang", "name", "newest", "downloads", "source" }
@@ -526,16 +535,42 @@ end
 
 -- ------------------------------------------------------------------- UI ---
 
-local function set_status(text)
+-- Colored status lines (VLC labels show HTML: checked live with the UI test).
+-- kind: "ok" green, "err" red, "warn" orange, "busy" blue, nil = normal.
+local KINDS = { ok = { "#1a7f37", "\226\156\148 " }, err = { "#b42318", "\226\156\150 " },
+                warn = { "#b54708", "\226\154\160 " }, busy = { "#0b5cad", "\226\143\179 " } }
+local status_plain, status_kind, loaded_plain, loaded_kind = "", nil, "", nil
+
+local function esc(text)
+  return (tostring(text or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+-- SECURITY: all text is escaped first (release names come from web sites).
+local function rich(text, kind, bold)
+  local body = esc(text)
+  local k = KINDS[kind]
+  if k then
+    if bold then body = "<b>" .. body .. "</b>" end
+    body = "<span style='color:" .. k[1] .. "'>" .. k[2] .. body .. "</span>"
+  end
+  if ui == "he" then return "<div dir='rtl'>" .. body .. "</div>" end
+  return "<span>" .. body .. "</span>"
+end
+
+local function set_status(text, kind)
+  status_plain, status_kind = text or "", kind
   if w.status then
-    w.status:set_text(text)
+    w.status:set_text(rich(status_plain, kind))
     dlg:update()
   end
 end
 
-local function set_loaded(text)
+local function status_text() return status_plain end
+
+local function set_loaded(text, kind)
+  loaded_plain, loaded_kind = text or "", kind
   if w.loaded then
-    w.loaded:set_text(text)
+    w.loaded:set_text(rich(loaded_plain, kind, true))
     dlg:update()
   end
 end
@@ -583,6 +618,7 @@ local function prefill()
   local title, season, episode = guess(item:name() or "")
   guessed.season, guessed.episode = season, episode
   simple.cand, simple.pos, simple.pick, simple.ack_uri = {}, 0, nil, nil
+  if slot_set then slot_set("next", nil) slot_set("translate", nil) end
   w.title:set_text(title)
   if w.season then w.season:set_text(season) end
   if w.episode then w.episode:set_text(episode) end
@@ -775,7 +811,12 @@ local function apply_search(records, prefix)
   elseif not have_first and results[1] then
     text = T("no_first_lang", lang_word(first), results[1].site, results[1].lang:upper()) .. "  " .. text
   end
-  set_status((prefix or "") .. text)
+  set_status((prefix or "") .. text, (#results == 0) and "warn" or nil)
+  if w.download and w.search then
+    -- Move the "next step" mark: after a search with results, Download is next.
+    w.search:set_text(T("search"))
+    w.download:set_text(#results > 0 and (MARK .. T("download")) or T("download"))
+  end
   if existing then
     set_loaded(T("loaded_existing", basename(existing)))
     current_sub = current_sub or existing
@@ -796,7 +837,7 @@ end
 
 -- Blocking search (auto mode). Returns the existing subtitle path, or nil.
 local function search_now(prefix)
-  set_status((prefix or "") .. T("searching"))
+  set_status((prefix or "") .. T("searching"), "busy")
   local records, err = call(search_request(), 60)
   if not records then
     if w.list then w.list:clear() end
@@ -810,7 +851,7 @@ end
 local function on_search()
   if w.style and w.style:get_checked() ~= prefs.style then on_style_apply() end
   save_prefs()
-  set_status(T("searching"))
+  set_status(T("searching"), "busy")
   if ensure_helper() then
     local id, err = submit(search_request())
     if not id then set_status(err) return end
@@ -820,7 +861,7 @@ local function on_search()
       apply_search(records)
     else
       pending_search = id
-      set_status(T("searching_bg"))
+      set_status(T("searching_bg"), "busy")
     end
   else
     local records, err = run_popen(search_request())
@@ -850,14 +891,15 @@ end
 
 local function download_and_load(r, prefix)
   prefix = prefix or ""
-  set_status(prefix .. T("downloading", r.site))
+  set_status(prefix .. T("downloading", r.site), "busy")
   local path, extra = download(r)
-  if not path then set_status(prefix .. T("download_failed", tostring(extra))) return nil end
+  if not path then set_status(prefix .. T("download_failed", tostring(extra)), "err") return nil end
   last_download = { path = path, lang = r.lang }
   current_sub = path
   load_subtitle(path)
-  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path) .. (extra or ""))
-  set_loaded(T("loaded", r.site, r.lang:upper(), r.release))
+  local warn = (extra or ""):find("quality") ~= nil
+  set_status(prefix .. T("saved", r.site, r.lang:upper(), r.release, path) .. (extra or ""), warn and "warn" or "ok")
+  set_loaded(T("loaded", r.site, r.lang:upper(), r.release), "ok")
   osd(T("osd_loaded", r.site .. " [" .. r.lang:upper() .. "]"))
   return path
 end
@@ -865,35 +907,36 @@ end
 -- Features 14 + 6: first lines and quality check, without loading.
 local function on_preview()
   local r = selected_result()
-  if not r then set_status(T("select_first")) return end
-  set_status(T("previewing", r.site))
+  if not r then set_status(T("select_first"), "warn") return end
+  set_status(T("previewing", r.site), "busy")
   local records, err = call({ action = "preview", token = r.token, media_uri = current_uri() }, 60)
-  if not records then set_status(T("download_failed", tostring(err))) return end
+  if not records then set_status(T("download_failed", tostring(err)), "err") return end
   for _, f in ipairs(records) do
     if f[1] == "PV" then
       local lines = {}
       for i = 4, #f do if f[i] ~= "" then lines[#lines + 1] = f[i] end end
       local warn = (f[3] and f[3] ~= "") and T("preview_warn", f[3]) or T("preview_ok")
-      set_status(T("preview", f[2] or "?", warn, table.concat(lines, "  /  ")))
+      set_status(T("preview", f[2] or "?", warn, table.concat(lines, "  /  ")),
+                 (f[3] and f[3] ~= "") and "warn" or "ok")
       return
     elseif f[1] == "ERR" then
-      set_status(T("download_failed", f[2] or "")) return
+      set_status(T("download_failed", f[2] or ""), "err") return
     end
   end
-  set_status(T("download_failed", "Unknown answer from the helper"))
+  set_status(T("download_failed", "Unknown answer from the helper"), "err")
 end
 
 -- Feature 8: bring back the subtitle that SubHub replaced.
 local function on_undo()
-  set_status(T("undoing"))
+  set_status(T("undoing"), "busy")
   local records, err = call({ action = "undo", media_uri = current_uri() }, 30)
   if not records then set_status(tostring(err)) return end
   for _, f in ipairs(records) do
     if f[1] == "OK" and f[2] then
       current_sub = f[2]
       load_subtitle(f[2])
-      set_status(T("undo_done", basename(f[2])))
-      set_loaded(T("undo_done", basename(f[2])))
+      set_status(T("undo_done", basename(f[2])), "ok")
+      set_loaded(T("undo_done", basename(f[2])), "ok")
       osd(T("osd_undo"))
       return
     elseif f[1] == "ERR" then
@@ -904,7 +947,7 @@ end
 
 local function on_download()
   local r = selected_result()
-  if not r then set_status(T("select_first")) return end
+  if not r then set_status(T("select_first"), "warn") return end
   download_and_load(r)
 end
 
@@ -927,12 +970,12 @@ local function run_auto()
   last_auto_uri = uri
   local existing = search_now(T("auto_prefix"))
   if existing then
-    set_status(T("auto_exists", basename(existing)))
+    set_status(T("auto_exists", basename(existing)), "ok")
     return
   end
   for _, e in ipairs(embedded) do
     if e.lang == selected_langs()[1] then
-      set_status(T("embedded_auto", lang_word(e.lang), e.n))
+      set_status(T("embedded_auto", lang_word(e.lang), e.n), "ok")
       return
     end
   end
@@ -979,7 +1022,7 @@ local function start_translation(path, target)
     launch_detached(script_path(), " --request " .. quote(rp))
   end
   pending_confirm = nil
-  set_status(T("translating", label_of(target)))
+  set_status(T("translating", label_of(target)), "busy")
 end
 
 -- First click: estimate the cost. Second click (same subtitle and language): start.
@@ -1002,20 +1045,20 @@ local function on_translate()
   elseif last_download then
     path, lang = last_download.path, last_download.lang
   else
-    set_status(T("translate_select"))
+    set_status(T("translate_select"), "warn")
     return
   end
   if lang == t[2] and not t[4] then
-    set_status(T("already_lang", label_of(t)))
+    set_status(T("already_lang", label_of(t)), "warn")
     return
   end
   local records, err = call({ action = "estimate", path = path, target = t[2] }, 15)
   if not records then set_status(err) return end
   for _, f in ipairs(records) do
-    if f[1] == "ERR" then set_status(T("tr_failed", f[2] or "")) return end
+    if f[1] == "ERR" then set_status(T("tr_failed", f[2] or ""), "err") return end
     if f[1] == "EST" then
       if f[5] == "1" then
-        set_status(T("cached"))
+        set_status(T("cached"), "busy")
         start_translation(path, t)
         return
       end
@@ -1023,14 +1066,14 @@ local function on_translate()
       local usd = tonumber(f[4] or "")
       if usd then
         local shown = usd < 0.01 and "0.01-" or string.format("%.2f", usd)
-        set_status(T("estimate", tonumber(f[2]) or 0, shown, f[6] or ""))
+        set_status(T("estimate", tonumber(f[2]) or 0, shown, f[6] or ""), "warn")
       else
-        set_status(T("estimate_noprice", tonumber(f[2]) or 0, f[6] or ""))
+        set_status(T("estimate_noprice", tonumber(f[2]) or 0, f[6] or ""), "warn")
       end
       return
     end
   end
-  set_status(T("tr_unclear"))
+  set_status(T("tr_unclear"), "warn")
 end
 
 -- Returns a status text, or nil when no translation job exists.
@@ -1041,10 +1084,10 @@ local function check_translation()
   f:close()
   local s = split_tabs(line:gsub("\r$", ""))
   if s[1] == "STARTING" then
-    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
-    return T("tr_starting")
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart"), "err" end
+    return T("tr_starting"), "busy"
   elseif s[1] == "RUNNING" then
-    return T("tr_running", s[2] or "")
+    return T("tr_running", s[2] or ""), "busy"
   elseif s[1] == "PARTIAL" then
     -- The minutes after the current position are ready: show them now.
     if s[2] and s[2] ~= "" and early_loaded ~= s[2] then
@@ -1052,21 +1095,21 @@ local function check_translation()
       load_subtitle(s[2])
       osd(T("osd_translated"))
     end
-    return T("tr_partial", s[3] or "")
+    return T("tr_partial", s[3] or ""), "busy"
   elseif s[1] == "DONE" then
     early_loaded = nil
     load_subtitle(s[2])
     current_sub = s[2]
     os.remove(status_file())
     local note = (s[3] and s[3] ~= "") and ("  (" .. s[3] .. ")") or ""
-    set_loaded(T("loaded_translation", basename(s[2])))
+    set_loaded(T("loaded_translation", basename(s[2])), "ok")
     osd(T("osd_translated"))
-    return T("tr_done", s[2]) .. note
+    return T("tr_done", s[2]) .. note, (note ~= "" and "warn" or "ok")
   elseif s[1] == "ERROR" then
     os.remove(status_file())
-    return T("tr_failed", s[2] or "")
+    return T("tr_failed", s[2] or ""), "err"
   end
-  return T("tr_unclear")
+  return T("tr_unclear"), "warn"
 end
 
 -- --------------------------------------------------------------- timing ---
@@ -1104,31 +1147,31 @@ local function shift_file(ms)
 end
 
 local function on_shift(seconds)
-  if not current_sub then set_status(T("no_sub")) return end
+  if not current_sub then set_status(T("no_sub"), "warn") return end
   local d = get_delay()
   if d and set_delay(d + seconds * 1000000) then
     set_status(T("offset", (d + seconds * 1000000) / 1000000))
     return
   end
   local ok, err = shift_file(math.floor(seconds * 1000))
-  if not ok then set_status(T("err", tostring(err))) return end
+  if not ok then set_status(T("err", tostring(err)), "err") return end
   load_subtitle(current_sub)
-  set_status(T("shifted", seconds))
+  set_status(T("shifted", seconds), "ok")
 end
 
 local function on_save_timing()
-  if not current_sub then set_status(T("no_sub")) return end
+  if not current_sub then set_status(T("no_sub"), "warn") return end
   local d = get_delay() or 0
   if d == 0 then set_status(T("timing_zero")) return end
   local ok, err = shift_file(math.floor(d / 1000))
-  if not ok then set_status(T("err", tostring(err))) return end
+  if not ok then set_status(T("err", tostring(err)), "err") return end
   set_delay(0)
   load_subtitle(current_sub)
-  set_status(T("timing_saved", d / 1000000))
+  set_status(T("timing_saved", d / 1000000), "ok")
 end
 
 local function on_sync()
-  if not current_sub then set_status(T("no_sub")) return end
+  if not current_sub then set_status(T("no_sub"), "warn") return end
   local f = io.open(sync_file(), "wb")
   if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
   local req = { action = "sync", path = current_sub, media_uri = current_uri() }
@@ -1145,7 +1188,7 @@ local function on_sync()
     rf:close()
     launch_detached(script_path(), " --request " .. quote(rp))
   end
-  set_status(T("sync_started"))
+  set_status(T("sync_started"), "busy")
 end
 
 local function check_sync()
@@ -1155,12 +1198,12 @@ local function check_sync()
   f:close()
   local s = split_tabs(line:gsub("\r$", ""))
   if s[1] == "STARTING" then
-    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
-    return T("sync_starting")
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart"), "err" end
+    return T("sync_starting"), "busy"
   elseif s[1] == "RUNNING" then
-    if s[2] == "subtitle" then return T("sync_running_sub") end
-    if s[2] == "audio" then return T("sync_running_audio") end
-    return T("sync_running")
+    if s[2] == "subtitle" then return T("sync_running_sub"), "busy" end
+    if s[2] == "audio" then return T("sync_running_audio"), "busy" end
+    return T("sync_running"), "busy"
   elseif s[1] == "DONE" then
     os.remove(sync_file())
     set_delay(0)
@@ -1171,10 +1214,10 @@ local function check_sync()
     local how = s[3] or ""
     if how == "" or how == "audio" then how = T("sync_audio")
     else how = how:gsub("^subtitle track", T("sync_track")) end
-    return T("sync_done", how, basename(s[2]))
+    return T("sync_done", how, basename(s[2])), "ok"
   elseif s[1] == "ERROR" then
     os.remove(sync_file())
-    return T("sync_failed", s[2] or "")
+    return T("sync_failed", s[2] or ""), "err"
   end
   return nil
 end
@@ -1183,7 +1226,7 @@ end
 
 local function on_folder()
   save_prefs()
-  if current_uri():sub(1, 5) ~= "file:" then set_status(T("no_sub")) return end
+  if current_uri():sub(1, 5) ~= "file:" then set_status(T("no_sub"), "warn") return end
   local f = io.open(batch_file(), "wb")
   if f then f:write("STARTING\t" .. tostring(os.time()) .. "\n") f:close() end
   local req = { action = "batch", media_uri = current_uri(), languages = selected_langs() }
@@ -1200,7 +1243,7 @@ local function on_folder()
     rf:close()
     launch_detached(script_path(), " --request " .. quote(rp))
   end
-  set_status(T("batch_started"))
+  set_status(T("batch_started"), "busy")
 end
 
 local function check_batch()
@@ -1210,17 +1253,17 @@ local function check_batch()
   f:close()
   local s = split_tabs(line:gsub("\r$", ""))
   if s[1] == "STARTING" then
-    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart") end
-    return T("batch_starting")
+    if os.difftime(os.time(), tonumber(s[2]) or os.time()) > 30 then return T("tr_nostart"), "err" end
+    return T("batch_starting"), "busy"
   elseif s[1] == "RUNNING" then
-    return T("batch_running", s[2] or "")
+    return T("batch_running", s[2] or ""), "busy"
   elseif s[1] == "DONE" then
     os.remove(batch_file())
     osd(T("batch_done", s[3] or ""))
-    return T("batch_done", s[3] or "")
+    return T("batch_done", s[3] or ""), "ok"
   elseif s[1] == "ERROR" then
     os.remove(batch_file())
-    return T("batch_failed", s[2] or "")
+    return T("batch_failed", s[2] or ""), "err"
   end
   return nil
 end
@@ -1228,14 +1271,14 @@ end
 -- ------------------------------------------------------- speed and style ---
 
 local function on_speed(from_fps, to_fps)
-  if not current_sub then set_status(T("no_sub")) return end
+  if not current_sub then set_status(T("no_sub"), "warn") return end
   local records, err = call({ action = "scale", path = current_sub, from_fps = from_fps, to_fps = to_fps }, 15)
-  if not records then set_status(T("err", tostring(err))) return end
+  if not records then set_status(T("err", tostring(err)), "err") return end
   for _, f in ipairs(records) do
-    if f[1] == "ERR" then set_status(T("err", f[2] or "")) return end
+    if f[1] == "ERR" then set_status(T("err", f[2] or ""), "err") return end
   end
   load_subtitle(current_sub)
-  set_status(T("speed_done", from_fps, to_fps))
+  set_status(T("speed_done", from_fps, to_fps), "ok")
 end
 
 -- Readable style: bigger text, an outline and a dark box behind the text, in a
@@ -1293,28 +1336,33 @@ local function on_refresh()
     if records then
       pending_search = nil
       apply_search(records)
-      texts[#texts + 1] = w.status:get_text()
+      texts[#texts + 1] = status_text()
     else
       texts[#texts + 1] = T("searching_bg")
     end
   end
-  local tr = check_translation()
-  if tr then texts[#texts + 1] = tr end
-  local sy = check_sync()
-  if sy then texts[#texts + 1] = sy end
-  local bt = check_batch()
-  if bt then texts[#texts + 1] = bt end
+  local kinds = {}
+  local tr, k1 = check_translation()
+  if tr then texts[#texts + 1] = tr kinds[#kinds + 1] = k1 end
+  local sy, k2 = check_sync()
+  if sy then texts[#texts + 1] = sy kinds[#kinds + 1] = k2 end
+  local bt, k3 = check_batch()
+  if bt then texts[#texts + 1] = bt kinds[#kinds + 1] = k3 end
   if w.style and w.style:get_checked() ~= prefs.style then
     on_style_apply()
-    texts[#texts + 1] = w.status:get_text()
+    texts[#texts + 1] = status_text()
   end
   if #texts == 0 then texts[1] = T("nothing_pending") end
-  set_status(table.concat(texts, "   "))
+  local kind = nil
+  for _, want in ipairs({ "err", "warn", "ok", "busy" }) do
+    for _, k in ipairs(kinds) do if k == want and not kind then kind = want end end
+  end
+  set_status(table.concat(texts, "   "), kind)
 end
 
 local function on_settings()
   local settings = join(ext_dir(), "subhub_settings.py")
-  if not file_exists(settings) then set_status(T("no_settings")) return end
+  if not file_exists(settings) then set_status(T("no_settings"), "err") return end
   launch_detached(settings, "")
   set_status(T("settings_open"))
 end
@@ -1333,11 +1381,21 @@ local function simple_candidates()
   return out
 end
 
+local on_next                               -- defined below
+
 local function load_candidate(pos)
   local r = simple.cand[pos]
   simple.pos, simple.pick = pos, r
   if download_and_load(r) then
-    set_status(T("simple_loaded", w.status:get_text(), pos, #simple.cand))
+    local key = (pos < #simple.cand) and "simple_loaded" or "simple_loaded_last"
+    set_status(T(key, status_text(), pos, #simple.cand), status_kind)
+    if pos < #simple.cand then slot_set("next", T("next_btn"), on_next) else slot_set("next", nil) end
+    local t = TARGETS[prefs.target] or TARGETS[1]
+    if r.lang ~= t[2] or t[4] then
+      slot_set("translate", T("translate_to", label_of(t)), on_translate)
+    else
+      slot_set("translate", nil)
+    end
   end
 end
 
@@ -1350,13 +1408,13 @@ local function on_find_load()
     -- Do not replace what is already there without a second click.
     if existing then
       simple.ack_uri = uri
-      set_status(T("simple_exists"))
+      set_status(T("simple_exists"), "warn")
       return
     end
     for _, e in ipairs(embedded) do
       if e.lang == first then
         simple.ack_uri = uri
-        set_status(T("simple_inside", lang_word(first), e.n))
+        set_status(T("simple_inside", lang_word(first), e.n), "warn")
         return
       end
     end
@@ -1367,20 +1425,22 @@ local function on_find_load()
     for _, r in ipairs(results) do
       if r.source ~= "In the video" and not (hide_hi() and r.hi) then simple.pick = r break end
     end
+    slot_set("next", nil)
     if simple.pick then
       local t = TARGETS[prefs.target] or TARGETS[1]
-      set_status(T("simple_no_lang", lang_word(first), simple.pick.lang:upper(), simple.pick.site, label_of(t)))
+      set_status(T("simple_no_lang", lang_word(first), simple.pick.lang:upper(), simple.pick.site, label_of(t)), "warn")
+      slot_set("translate", STAR .. T("translate_to", label_of(t)), on_translate)
     else
-      set_status(T("simple_none"))
+      set_status(T("simple_none"), "warn")
     end
     return
   end
   load_candidate(1)
 end
 
-local function on_next()
+on_next = function()
   if #simple.cand == 0 then set_status(T("simple_ready")) return end
-  if simple.pos >= #simple.cand then set_status(T("simple_no_next")) return end
+  if simple.pos >= #simple.cand then set_status(T("simple_no_next"), "warn") return end
   load_candidate(simple.pos + 1)
 end
 
@@ -1394,7 +1454,7 @@ local function safe(fn)
     if pcall then
       local ok, err = pcall(fn)
       if not ok then
-        set_status(T("err", tostring(err)))
+        set_status(T("err", tostring(err)), "err")
         vlc.msg.err("subhub: " .. tostring(err))
       end
     else
@@ -1403,16 +1463,39 @@ local function safe(fn)
   end
 end
 
+-- Show a button in a slot (label + callback) or hide it (label = nil).
+-- Without del_widget (older VLC), the simple window keeps all buttons.
+slot_set = function(name, label, cb)
+  local sl = slots[name]
+  if not (sl and dlg and dlg.del_widget) then return end
+  if sl.label == label then return end
+  if sl.widget then dlg:del_widget(sl.widget) end
+  if label then
+    sl.widget = dlg:add_button(label, safe(cb), sl.col, sl.row, 1, 1)
+  else
+    sl.widget = dlg:add_label("", sl.col, sl.row, 1, 1)
+  end
+  sl.label = label
+  dlg:update()
+end
+
 local switch_mode
 
 -- Simple window: 5 controls for the main task (UX review, stage 5, F-02/F-03/F-07).
 local function build_simple()
   dlg:add_label(T("title"), 1, 1, 1, 1)
   w.title = dlg:add_text_input("", 2, 1, 3, 1)
-  dlg:add_button(T("find_btn"), safe(on_find_load), 1, 2, 1, 1)
-  dlg:add_button(T("next_btn"), safe(on_next), 2, 2, 1, 1)
+  dlg:add_button(MARK .. T("find_btn"), safe(on_find_load), 1, 2, 1, 1)
   local t = TARGETS[prefs.target] or TARGETS[1]
-  dlg:add_button(T("translate_to", label_of(t)), safe(on_translate), 3, 2, 1, 1)
+  slots = {}
+  if dlg.del_widget then
+    -- Next and Translate appear when they are useful.
+    slots.next = { col = 2, row = 2, widget = dlg:add_label("", 2, 2, 1, 1) }
+    slots.translate = { col = 3, row = 2, widget = dlg:add_label("", 3, 2, 1, 1) }
+  else
+    dlg:add_button(T("next_btn"), safe(on_next), 2, 2, 1, 1)
+    dlg:add_button(T("translate_to", label_of(t)), safe(on_translate), 3, 2, 1, 1)
+  end
   dlg:add_button(T("more_btn"), safe(function() switch_mode(2) end), 4, 2, 1, 1)
   w.loaded = dlg:add_label(T("loaded_none"), 1, 3, 4, 1)
   w.status = dlg:add_label(T("simple_ready"), 1, 4, 4, 1)
@@ -1433,8 +1516,8 @@ local function build_advanced()
   fill_dropdown(w.langs, LANG_SETS, prefs.langs)
   dlg:add_label(T("imdb"), 3, 3, 1, 1)
   w.imdb = dlg:add_text_input("", 4, 3, 1, 1)
-  dlg:add_button(T("search"), safe(on_search), 1, 4, 1, 1)
-  dlg:add_button(T("download"), safe(on_download), 2, 4, 1, 1)
+  w.search = dlg:add_button(MARK .. T("search"), safe(on_search), 1, 4, 1, 1)
+  w.download = dlg:add_button(T("download"), safe(on_download), 2, 4, 1, 1)
   dlg:add_button(T("translate"), safe(on_translate), 3, 4, 1, 1)
   w.target = dlg:add_dropdown(4, 4, 1, 1)
   fill_dropdown(w.target, TARGETS, prefs.target)
@@ -1476,8 +1559,8 @@ end
 -- window is made again; the title, status and results stay.
 switch_mode = function(mode)
   local title = w.title and w.title:get_text() or ""
-  local status = w.status and w.status:get_text() or ""
-  local loaded = w.loaded and w.loaded:get_text() or ""
+  local status, skind = status_plain, status_kind
+  local loaded, lkind = loaded_plain, loaded_kind
   save_prefs()
   prefs.mode = mode
   save_prefs()
@@ -1485,9 +1568,13 @@ switch_mode = function(mode)
   dlg, w = nil, {}
   show_dialog(true)
   w.title:set_text(title)
-  w.status:set_text(status)
-  w.loaded:set_text(loaded)
+  set_status(status, skind)
+  set_loaded(loaded, lkind)
   render_results()
+  if w.download and w.search and #results > 0 then
+    w.search:set_text(T("search"))
+    w.download:set_text(MARK .. T("download"))
+  end
   dlg:update()
 end
 
@@ -1520,7 +1607,7 @@ function activate()
   show_dialog()
   local missing = missing_functions()
   if #missing > 0 then
-    set_status(T("blocked", table.concat(missing, ", ")))
+    set_status(T("blocked", table.concat(missing, ", ")), "err")
     vlc.msg.warn("subhub: missing functions: " .. table.concat(missing, ", "))
     return
   end
@@ -1532,7 +1619,7 @@ function activate()
     for _, f in ipairs(records or {}) do
       if f[1] == "UPD" then
         local where = (f[3] and f[3] ~= "") and T("update_in", f[3]) or ""
-        set_status(w.status:get_text() .. "   " .. T("update", f[2] or "?", where))
+        set_status(status_text() .. "   " .. T("update", f[2] or "?", where))
       end
     end
   end)()
